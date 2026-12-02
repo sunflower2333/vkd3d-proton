@@ -146,6 +146,8 @@ def main():
     parser.add_argument("--build-dir", type=Path, required=True)
     parser.add_argument("--architecture", choices=MACHINES, required=True)
     parser.add_argument("--paired-icd", type=Path, required=True)
+    parser.add_argument("--paired-dependency", type=Path, action="append", default=[],
+                        help="DLL dependency shipped beside the paired ICD")
     parser.add_argument("--runtime-test", type=Path,
                         help="optional isolated runtime-test executable")
     parser.add_argument("--runtime-test-build-record", type=Path,
@@ -167,6 +169,12 @@ def main():
     icd_name = f"viogpud3d12_vk_{args.architecture}.dll"
     copies = {"viogpud3d12.dll": binaries / "viogpud3d12.dll",
               icd_name: args.paired_icd.resolve(strict=True)}
+    for dependency in args.paired_dependency:
+        dependency = dependency.resolve(strict=True)
+        name = dependency.name
+        if name in copies:
+            raise ValueError(f"duplicate paired dependency name: {name}")
+        copies[name] = dependency
     importlibs = [binaries / name for name in ("viogpud3d12.dll.a", "viogpud3d12.lib")
                   if (binaries / name).is_file()]
     if len(importlibs) != 1:
