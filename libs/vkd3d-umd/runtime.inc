@@ -36,6 +36,12 @@ bool native_tracing() {
     static const bool enabled = native_env_is("VIOGPU_D3D12_TRACE", '1');
     return enabled;
 }
+bool native_trace_file_on() {
+    // File capture is separate from debugger output so a diagnostic run can
+    // retain the complete DDI/resource trace without requiring a debugger.
+    static const bool enabled = native_env_is("VIOGPU_D3D12_TRACE_FILE", '1');
+    return enabled;
+}
 /* Opt-in CPU timing (VIOGPU_D3D12_TIMING=1): accumulated QPC per phase,
  * appended to C:\Users\Public\cc\d3d12-timing.txt every 600 frames. */
 enum NativeTimer { NT_EXECUTE, NT_SUBMIT, NT_RENDER, NT_HOP_BEFORE, NT_HOP_AFTER, NT_REAP, NT_FACTS, NT_PRESENT,
@@ -83,7 +89,7 @@ void native_timing_frame() {
     if (f != INVALID_HANDLE_VALUE) { DWORD w = 0; WriteFile(f, line, (DWORD)std::strlen(line), &w, nullptr); CloseHandle(f); }
 }
 void native_trace(const char *format, ...) {
-    if (!native_tracing()) return;
+    if (!native_tracing() && !native_trace_file_on()) return;
     char line[512];
     va_list args;
     va_start(args, format);
@@ -92,8 +98,20 @@ void native_trace(const char *format, ...) {
     if (n < 0) return;
     size_t len = std::strlen(line);
     line[len] = '\n'; line[len + 1] = 0;
-    OutputDebugStringA("[viogpud3d12] ");
-    OutputDebugStringA(line);
+    if (native_tracing()) {
+        OutputDebugStringA("[viogpud3d12] ");
+        OutputDebugStringA(line);
+    }
+    if (native_trace_file_on()) {
+        HANDLE file = CreateFileA("C:\\Users\\Public\\cc\\d3d12-trace.txt", FILE_APPEND_DATA,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            WriteFile(file, line, static_cast<DWORD>(len + 1), &written, nullptr);
+            CloseHandle(file);
+        }
+    }
 }
 
 struct NativeAdapter : NativeAdapterFacts {
