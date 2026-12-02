@@ -132,20 +132,34 @@ bool native_header_valid(const NativeAbiHeader &h, uint32_t size) {
 HRESULT native_heap_generation(Context *ctx) {
     if (!ctx || ctx->native_retiring || !ctx->runtime_device.handle) {
         if (ctx) ctx->native_generation_cached = false;
+        native_trace("native heap generation unavailable ctx=%p retiring=%u runtime=%p",
+            (void *)ctx, ctx ? unsigned(ctx->native_retiring) : 0u,
+            ctx ? ctx->runtime_device.handle : nullptr);
         return DXGI_ERROR_DEVICE_REMOVED;
     }
     NativeAdapterFacts current_facts{};
     HRESULT hr = native_query_adapter_facts(*ctx->native_adapter, current_facts);
     if (ctx->native_retiring || hr == DXGI_ERROR_UNSUPPORTED) {
         ctx->native_generation_cached = false;
+        native_trace("native heap generation reset identity hr=%08x retiring=%u",
+            static_cast<unsigned>(hr), unsigned(ctx->native_retiring));
         return DXGI_ERROR_DEVICE_REMOVED;
     }
     if (FAILED(hr)) {
         ctx->native_generation_cached = false;
+        native_trace("native heap generation query failed hr=%08x", static_cast<unsigned>(hr));
         return hr;
     }
     if (!native_same_identity_facts(current_facts, ctx->native_facts)) {
         ctx->native_generation_cached = false;
+        native_trace("native heap generation identity mismatch current(gen=%llu luid=%02x%02x%02x%02x%02x%02x%02x%02x coherent=%u/%u) expected(gen=%llu luid=%02x%02x%02x%02x%02x%02x%02x%02x coherent=%u/%u)",
+            static_cast<unsigned long long>(current_facts.generation), current_facts.luid[0], current_facts.luid[1],
+            current_facts.luid[2], current_facts.luid[3], current_facts.luid[4], current_facts.luid[5],
+            current_facts.luid[6], current_facts.luid[7], unsigned(current_facts.has_cached_coherent_memory.known),
+            unsigned(current_facts.has_cached_coherent_memory.value), static_cast<unsigned long long>(ctx->native_facts.generation),
+            ctx->native_facts.luid[0], ctx->native_facts.luid[1], ctx->native_facts.luid[2], ctx->native_facts.luid[3],
+            ctx->native_facts.luid[4], ctx->native_facts.luid[5], ctx->native_facts.luid[6], ctx->native_facts.luid[7],
+            unsigned(ctx->native_facts.has_cached_coherent_memory.known), unsigned(ctx->native_facts.has_cached_coherent_memory.value));
         return DXGI_ERROR_DEVICE_REMOVED;
     }
     ctx->native_generation_cached = true;
@@ -511,6 +525,67 @@ HRESULT native_heap_create_impl(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATEHEAP
 HRESULT native_primary_create(D3D12DDI_HDEVICE device, const D3D12DDIARG_CREATEHEAP_0001 *args,
         D3D12DDI_HHEAP heap_slot, D3D12DDI_HRTRESOURCE runtime, const D3D12DDIARG_CREATERESOURCE_0003 *resource,
         D3D12DDI_HRESOURCE resource_slot);
+
+/* Failure-only descriptor capture for the native CreateCommittedResource path.
+ * The normal tracing switches are both off by default, and only scalar copies
+ * are retained so callback re-entry cannot invalidate diagnostic storage. */
+struct NativeHeapCreateTrace {
+    bool enabled;
+    const char *stage = "unknown";
+    HRESULT result = S_OK;
+    uint64_t heap_bytes = 0, heap_alignment = 0, resource_width = 0, reuse_offset = 0;
+    UINT heap_pool = 0, heap_cpu = 0, heap_flags = 0, creation_node = 0, visible_node = 0;
+    UINT resource_type = 0, resource_height = 0, resource_depth = 0, resource_mips = 0;
+    UINT resource_format = 0, resource_samples = 0, resource_quality = 0, resource_layout = 0;
+    UINT resource_flags = 0, resource_state = 0, clear_format = 0, clear_stencil = 0;
+    float clear_depth = 0.0f, clear_color[4]{};
+    const void *row_major = nullptr, *reuse_resource = nullptr, *heap_slot = nullptr, *resource_slot = nullptr;
+    HANDLE runtime_resource = nullptr;
+    NativeHeapCreateTrace(const D3D12DDIARG_CREATEHEAP_0001 *heap,
+            const D3D12DDIARG_CREATERESOURCE_0003 *resource,
+            const D3D12DDI_CLEAR_VALUES *clear, D3D12DDI_HHEAP slot,
+            D3D12DDI_HRTRESOURCE runtime, D3D12DDI_HRESOURCE resource_handle)
+        : enabled(native_tracing() || native_trace_file_on()) {
+        if (!enabled) return;
+        heap_slot = slot.pDrvPrivate; resource_slot = resource_handle.pDrvPrivate; runtime_resource = runtime.handle;
+        if (heap) {
+            heap_bytes = heap->ByteSize; heap_alignment = heap->Alignment;
+            heap_pool = static_cast<UINT>(heap->MemoryPool); heap_cpu = static_cast<UINT>(heap->CPUPageProperty);
+            heap_flags = static_cast<UINT>(heap->Flags); creation_node = heap->CreationNodeMask;
+            visible_node = heap->VisibleNodeMask;
+        }
+        if (resource) {
+            resource_type = static_cast<UINT>(resource->ResourceType); resource_width = resource->Width;
+            resource_height = resource->Height; resource_depth = resource->DepthOrArraySize;
+            resource_mips = resource->MipLevels; resource_format = static_cast<UINT>(resource->Format);
+            resource_samples = resource->SampleDesc.Count; resource_quality = resource->SampleDesc.Quality;
+            resource_layout = static_cast<UINT>(resource->Layout); resource_flags = static_cast<UINT>(resource->Flags);
+            resource_state = static_cast<UINT>(resource->InitialResourceState);
+            row_major = resource->pRowMajorLayout; reuse_resource = resource->ReuseBufferGPUVA.BaseAddress.UMD.hResource.pDrvPrivate;
+            reuse_offset = resource->ReuseBufferGPUVA.BaseAddress.UMD.Offset;
+        }
+        if (clear) {
+            clear_format = static_cast<UINT>(clear->Format);
+            std::memcpy(clear_color, clear->Color, sizeof(clear_color));
+            clear_depth = clear->DepthStencil.Depth; clear_stencil = clear->DepthStencil.Stencil;
+        }
+    }
+    HRESULT finish(HRESULT hr, const char *where) {
+        result = hr; stage = where; return hr;
+    }
+    ~NativeHeapCreateTrace() {
+        if (!enabled || SUCCEEDED(result)) return;
+        native_trace("CreateHeapAndResource failure stage=%s hr=%08x heap(bytes=%llu align=%llu pool=%u cpu=%u flags=%x nodes=%u/%u slot=%p runtime=%p) resource(type=%u width=%llu height=%u depth=%u mips=%u format=%u samples=%u/%u layout=%u flags=%x state=%x rowmajor=%p reuse=%p/%llu resource_slot=%p) clear(format=%u color=%g,%g,%g,%g depth=%g stencil=%u)",
+            stage, static_cast<unsigned>(result), static_cast<unsigned long long>(heap_bytes),
+            static_cast<unsigned long long>(heap_alignment), heap_pool, heap_cpu, heap_flags,
+            creation_node, visible_node, heap_slot, runtime_resource, resource_type,
+            static_cast<unsigned long long>(resource_width), resource_height, resource_depth,
+            resource_mips, resource_format, resource_samples, resource_quality, resource_layout,
+            resource_flags, resource_state, row_major, reuse_resource,
+            static_cast<unsigned long long>(reuse_offset), resource_slot, clear_format,
+            clear_color[0], clear_color[1], clear_color[2], clear_color[3], clear_depth, clear_stencil);
+    }
+};
 HRESULT APIENTRY native_heap_create(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATEHEAP_0001 *args,
         D3D12DDI_HHEAP slot, D3D12DDI_HRTRESOURCE runtime_resource,
         const D3D12DDIARG_CREATERESOURCE_0003 *resource, const D3D12DDI_CLEAR_VALUES *clear,
@@ -531,13 +606,14 @@ HRESULT native_heap_create_impl(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATEHEAP
         D3D12DDI_HHEAP slot, D3D12DDI_HRTRESOURCE runtime_resource,
         const D3D12DDIARG_CREATERESOURCE_0003 *resource, const D3D12DDI_CLEAR_VALUES *clear,
         D3D12DDI_HRESOURCE resource_slot) {
+    NativeHeapCreateTrace trace(args, resource, clear, slot, runtime_resource, resource_slot);
     // Capture Resource GPU VA creates only a logical resource. It does not
     // create an allocation or acquire another runtime hResource association.
-    if (!args) return native_child_create(h, slot, resource, clear, resource_slot);
+    if (!args) return trace.finish(native_child_create(h, slot, resource, clear, resource_slot), "child");
     if ((args->Flags & D3D12DDI_HEAP_FLAG_PRIMARY) && resource)
-        return native_primary_create(h, args, slot, runtime_resource, resource, resource_slot);
+        return trace.finish(native_primary_create(h, args, slot, runtime_resource, resource, resource_slot), "primary");
     NativeHeapOperation op(context(h));
-    if (!op.live()) return DXGI_ERROR_DEVICE_REMOVED;
+    if (!op.live()) return trace.finish(DXGI_ERROR_DEVICE_REMOVED, "device-not-live");
     auto *ctx = op.ctx;
     auto heap_request = *args;
     const auto resource_request = resource ? *resource : D3D12DDIARG_CREATERESOURCE_0003{};
@@ -545,20 +621,20 @@ HRESULT native_heap_create_impl(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATEHEAP
     if (resource) resource = &resource_request;
     const bool implicit = args->ByteSize == UINT64_MAX && resource;
     HRESULT hr;
-    if (!implicit && FAILED(hr = native_heap_desc(args, resource))) return hr;
-    if (!ctx->kernel_callbacks.pfnDeallocate2Cb) return DXGI_ERROR_UNSUPPORTED;
+    if (!implicit && FAILED(hr = native_heap_desc(args, resource))) return trace.finish(hr, "heap-desc");
+    if (!ctx->kernel_callbacks.pfnDeallocate2Cb) return trace.finish(DXGI_ERROR_UNSUPPORTED, "allocator-contract");
     // This is an optional performance hint, never an initial clear. Validate
     // all used fields before any callback can expire the caller's storage.
     // Vulkan has no matching creation hint and the embedded VKD3D engine also
     // ignores optimized_clear_value (resource.c). Do not invent GPU work or
     // a dependency on a clear value after creation.
-    if (FAILED(hr = native_heap_optimized_clear(resource, clear))) return hr;
+    if (FAILED(hr = native_heap_optimized_clear(resource, clear))) return trace.finish(hr, "clear-value");
     if (!slot.pDrvPrivate || (resource != nullptr) != (resource_slot.pDrvPrivate != nullptr) ||
             slot.pDrvPrivate == h.pDrvPrivate || resource_slot.pDrvPrivate == h.pDrvPrivate ||
             native_heap_find(ctx, slot.pDrvPrivate) || native_open_slot_pending(ctx, slot.pDrvPrivate) ||
             native_open_slot_pending(ctx, resource_slot.pDrvPrivate) ||
             (resource && !native_open_slots_free(ctx, slot.pDrvPrivate, resource_slot.pDrvPrivate)) ||
-            native_runtime_resource_in_use(ctx, runtime_resource.handle)) return E_INVALIDARG;
+            native_runtime_resource_in_use(ctx, runtime_resource.handle)) return trace.finish(E_INVALIDARG, "slot-validation");
     NativeOpenReservation reservation(ctx, slot.pDrvPrivate, resource_slot.pDrvPrivate, runtime_resource.handle);
     const bool texture = resource && resource->ResourceType == D3D12DDI_RT_TEXTURE2D;
     const bool render_target = texture && (resource->Flags & D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET);
@@ -568,24 +644,25 @@ HRESULT native_heap_create_impl(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATEHEAP
     D3D12DDI_RESOURCE_ALLOCATION_INFO resource_info{};
     if (resource) {
         hr = native_resource_allocation(ctx, *resource, resource_info);
-        if (!op.live()) return DXGI_ERROR_DEVICE_REMOVED;
-        if (FAILED(hr)) return hr;
+        if (!op.live()) return trace.finish(DXGI_ERROR_DEVICE_REMOVED, "resource-allocation-reentry");
+        if (FAILED(hr)) return trace.finish(hr, "resource-allocation");
         const auto bytes = resource_info.ResourceDataSize;
         const auto alignment = resource_info.ResourceDataAlignment;
-        if (!bytes || !alignment || bytes % alignment) return E_INVALIDARG;
+        if (!bytes || !alignment || bytes % alignment) return trace.finish(E_INVALIDARG, "allocation-size");
         if (implicit) {
             // The runtime leaves the committed heap size to the driver.
             heap_request.ByteSize = bytes;
             heap_request.Alignment = alignment;
-            if (FAILED(hr = native_heap_desc(args, resource))) return hr;
+            if (FAILED(hr = native_heap_desc(args, resource))) return trace.finish(hr, "committed-heap-desc");
         }
         if (alignment != (args->Alignment ? args->Alignment : native_heap_alignment) || bytes > args->ByteSize)
-            return E_INVALIDARG;
+            return trace.finish(E_INVALIDARG, "heap-alignment");
         resource_info.Layout = texture ? D3D12DDI_TL_DEVICE_DEPENDENT_SWIZZLE_0 : D3D12DDI_TL_ROW_MAJOR;
     }
-    if (FAILED(hr = native_heap_generation(ctx)) || FAILED(hr = native_heap_open_context(ctx))) return hr;
+    if (FAILED(hr = native_heap_generation(ctx))) return trace.finish(hr, "generation-before-allocate");
+    if (FAILED(hr = native_heap_open_context(ctx))) return trace.finish(hr, "open-context");
     auto *heap = new (std::nothrow) NativeHeap;
-    if (!heap) return E_OUTOFMEMORY;
+    if (!heap) return trace.finish(E_OUTOFMEMORY, "heap-object");
     heap->bytes = args->ByteSize; heap->alignment = args->Alignment ? args->Alignment : native_heap_alignment;
     heap->pageable = true;
     heap->slot = slot.pDrvPrivate; heap->runtime_resource = runtime_resource.handle;
@@ -593,7 +670,7 @@ HRESULT native_heap_create_impl(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATEHEAP
     // Turnip's coherent Vulkan memory types are CPU visible even when the
     // native D3D heap prohibits MapHeap. Keep the DDI permission separate.
     heap->flags = 6;
-    if (FAILED(hr = native_heap_reserve(ctx, heap))) { delete heap; return hr; }
+    if (FAILED(hr = native_heap_reserve(ctx, heap))) { delete heap; return trace.finish(hr, "reserve"); }
     heap->pending = true;
     NativeAllocationInfo data{};
     data.header = native_header(sizeof(data)); data.size = heap->bytes; data.alignment = 4096;
@@ -606,9 +683,13 @@ HRESULT native_heap_create_impl(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATEHEAP
     hr = ctx->kernel_callbacks.pfnAllocateCb(ctx->runtime_device.handle, &create);
     heap->allocation = allocation.hAllocation; heap->pending = false;
     heap->resource_created = runtime_resource.handle && (SUCCEEDED(hr) || create.hKMResource || heap->allocation);
-    if (!op.live()) hr = DXGI_ERROR_DEVICE_REMOVED;
-    if (SUCCEEDED(hr) && !heap->allocation) hr = E_FAIL;
-    if (SUCCEEDED(hr)) hr = native_heap_generation(ctx);
+    if (!op.live()) { hr = DXGI_ERROR_DEVICE_REMOVED; trace.stage = "allocation-callback-reentry"; }
+    if (FAILED(hr) && !std::strcmp(trace.stage, "unknown")) trace.stage = "allocation-callback";
+    if (SUCCEEDED(hr) && !heap->allocation) { hr = E_FAIL; trace.stage = "allocation-handle"; }
+    if (SUCCEEDED(hr)) {
+        hr = native_heap_generation(ctx);
+        if (FAILED(hr)) trace.stage = "generation-after-allocate";
+    }
     if (SUCCEEDED(hr) && resource) {
         vkdu_object *memory = nullptr, *buffer = nullptr;
         heap->slot = nullptr; // No native slot is published while Vulkan imports.
@@ -620,9 +701,13 @@ HRESULT native_heap_create_impl(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATEHEAP
                 texture ? vkdu_texture_heap_import(ctx->backend, ctx, heap, heap->bytes, &memory) :
                 vkdu_memory_heap_import(ctx->backend, ctx, heap, heap->bytes, heap->cpu_visible, &memory);
         }
+        if (FAILED(hr)) trace.stage = "backend-import";
         // Import can synchronously retire the runtime. Do not begin placement
         // against that device after reacquiring the callback lock.
-        if (SUCCEEDED(hr)) hr = native_heap_generation(ctx);
+        if (SUCCEEDED(hr)) {
+            hr = native_heap_generation(ctx);
+            if (FAILED(hr)) trace.stage = "generation-after-import";
+        }
         {
             NativeBackendCall backend_call(ctx);
             if (SUCCEEDED(hr)) hr = subresources ? vkdu_texture2d_shape_place(ctx->backend, memory, 0, &shape,
@@ -638,6 +723,7 @@ HRESULT native_heap_create_impl(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATEHEAP
                     static_cast<uint32_t>(resource->InitialResourceState), &buffer);
             vkdu_object_destroy(memory);
         }
+        if (FAILED(hr) && !std::strcmp(trace.stage, "unknown")) trace.stage = "backend-resource";
         if (SUCCEEDED(hr)) hr = native_heap_generation(ctx);
         if (SUCCEEDED(hr) && (!op.live() || (!texture && vkdu_buffer_address(buffer) != heap->address)))
             hr = DXGI_ERROR_DEVICE_REMOVED;
@@ -650,21 +736,23 @@ HRESULT native_heap_create_impl(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATEHEAP
             }
         }
         if (FAILED(hr)) {
+            if (!std::strcmp(trace.stage, "unknown")) trace.stage = "backend-resource";
             NativeBackendCall backend_call(ctx);
             vkdu_object_destroy(buffer);
         }
     }
     if (FAILED(hr)) {
+        if (!std::strcmp(trace.stage, "unknown")) trace.stage = "cleanup";
         heap->slot = nullptr;
         if (op.live()) native_heap_cleanup(ctx, heap);
         // Retain an orphaned allocation and its VA when deallocation fails.
         // Runtime device destruction owns final kernel cleanup after retirement.
         if (!heap->allocation && !heap->resource_created) native_heap_erase(ctx, heap);
-        return hr;
+        return trace.finish(hr, trace.stage);
     }
     heap->slot = slot.pDrvPrivate;
     new (slot.pDrvPrivate) NativeHeapSlot{native_heap_magic};
-    return S_OK;
+    return trace.finish(S_OK, "success");
 }
 
 HRESULT native_heap_map_record(Context *value, NativeHeap *heap, void **out) {

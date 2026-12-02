@@ -31,6 +31,7 @@ struct NativeFence;
 struct NativeOpenReservation;
 struct Context;
 struct Object;
+void native_trace(const char *, ...);
 void native_heap_forget(Context *);
 void native_heap_retire(Context *);
 void native_submission_forget(Context *);
@@ -198,15 +199,23 @@ void release(Context *value) {
 }
 void error(Context *value, HRESULT result) {
     if (!value || SUCCEEDED(result)) return;
+    const bool fatal = result == DXGI_ERROR_DEVICE_REMOVED || result == DXGI_ERROR_DEVICE_RESET ||
+        result == DXGI_ERROR_DEVICE_HUNG || result == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
     // A runtime error callback can synchronously retire the native device.
     // Retain Context until its recursive callback lock has been released.
-    if (!retain_live(value)) return;
+    const bool retained = retain_live(value);
+    if (!retained) {
+        if (fatal) native_trace("native device fatal hr=%08x ctx=%p retained=0",
+            static_cast<unsigned>(result), (void *)value);
+        return;
+    }
     {
         std::lock_guard<NativeCallbackMutex> lock(value->error_mutex);
+        if (fatal)
+            native_trace("native device fatal hr=%08x ctx=%p retained=1 retiring=%u backend=%p",
+                static_cast<unsigned>(result), (void *)value, unsigned(value->native_retiring), (void *)value->backend);
         value->last_error = result;
-        if (value->backend && value->native_adapter &&
-                (result == DXGI_ERROR_DEVICE_REMOVED || result == DXGI_ERROR_DEVICE_RESET ||
-                 result == DXGI_ERROR_DEVICE_HUNG || result == DXGI_ERROR_DRIVER_INTERNAL_ERROR))
+        if (value->backend && value->native_adapter && fatal)
             vkdu_device_remove(value->backend, result);
         if (value->report) value->report(value->report_context, result);
     }

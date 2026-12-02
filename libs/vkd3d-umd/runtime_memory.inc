@@ -64,23 +64,48 @@ int32_t MWD_CALL native_runtime_context(void *owner, mwd_context_info *out) {
     out->context_id = op.ctx->native_context_id; out->queue_id = op.ctx->native_queue_id;
     return S_OK;
 }
+struct NativeRuntimeAllocateTrace {
+    const bool enabled = native_tracing() || native_trace_file_on();
+    const uint64_t requested_size, requested_alignment, requested_address;
+    const uint32_t requested_flags;
+    const char *stage = "unknown";
+    HRESULT result = S_OK, cleanup_result = S_OK;
+    NativeRuntimeAllocateTrace(uint64_t size, uint64_t alignment, uint64_t requested,
+            uint32_t flags) : requested_size(size), requested_alignment(alignment),
+            requested_address(requested), requested_flags(flags) {}
+    HRESULT finish(HRESULT hr, const char *where) {
+        result = hr; stage = where; return hr;
+    }
+    ~NativeRuntimeAllocateTrace() {
+        if (!enabled || SUCCEEDED(result)) return;
+        native_trace("native_runtime_allocate failure stage=%s hr=%08x size=%llu align=%llu requested=%llu flags=%x cleanup_hr=%08x",
+            stage, static_cast<unsigned>(result), static_cast<unsigned long long>(requested_size),
+            static_cast<unsigned long long>(requested_alignment), static_cast<unsigned long long>(requested_address),
+            requested_flags, static_cast<unsigned>(cleanup_result));
+    }
+};
 int32_t MWD_CALL native_runtime_allocate(void *owner, uint64_t size, uint64_t alignment,
         uint64_t requested, uint32_t flags, mwd_allocation *out) {
-    if (!out) return E_POINTER;
+    NativeRuntimeAllocateTrace trace(size, alignment, requested, flags);
+    if (!out) return trace.finish(E_POINTER, "output");
     *out = {};
     NativeHeapOperation op(static_cast<Context *>(owner));
-    if (!op.live()) return DXGI_ERROR_DEVICE_REMOVED;
+    if (!op.live()) return trace.finish(DXGI_ERROR_DEVICE_REMOVED, "device-not-live");
     if (!size || size > (UINT32_MAX & ~uint64_t(4095)) || alignment < 4096 ||
             (alignment & (alignment - 1)) || (requested & (alignment - 1)) ||
-            (flags & ~14u) || !(flags & 4u)) return E_INVALIDARG;
+            (flags & ~14u) || !(flags & 4u)) return trace.finish(E_INVALIDARG, "argument-validation");
     HRESULT hr = native_heap_generation(op.ctx);
-    if (SUCCEEDED(hr)) hr = native_heap_open_context(op.ctx);
-    if (FAILED(hr)) return hr;
+    if (FAILED(hr)) return trace.finish(hr, "generation-before-open");
+    hr = native_heap_open_context(op.ctx);
+    if (FAILED(hr)) return trace.finish(hr, "open-context");
     auto *heap = new (std::nothrow) NativeHeap;
-    if (!heap) return E_OUTOFMEMORY;
+    if (!heap) return trace.finish(E_OUTOFMEMORY, "allocation-object");
     heap->bytes = (size + 4095) & ~uint64_t(4095);
     heap->alignment = alignment; heap->flags = flags; heap->cpu_visible = (flags & 2) != 0;
-    if (FAILED(hr = native_heap_reserve(op.ctx, heap, requested))) { delete heap; return hr; }
+    if (FAILED(hr = native_heap_reserve(op.ctx, heap, requested))) {
+        delete heap;
+        return trace.finish(hr, "reserve");
+    }
     heap->pending = true;
     NativeAllocationInfo info{};
     info.header = native_header(sizeof(info)); info.size = heap->bytes; info.alignment = 4096;
@@ -92,16 +117,20 @@ int32_t MWD_CALL native_runtime_allocate(void *owner, uint64_t size, uint64_t al
     args.NumAllocations = 1; args.pAllocationInfo = &allocation;
     hr = op.ctx->kernel_callbacks.pfnAllocateCb(op.ctx->runtime_device.handle, &args);
     heap->allocation = allocation.hAllocation; heap->pending = false;
-    if (!op.live()) hr = DXGI_ERROR_DEVICE_REMOVED;
-    if (SUCCEEDED(hr) && !heap->allocation) hr = E_FAIL;
-    if (SUCCEEDED(hr)) hr = native_heap_generation(op.ctx);
+    if (!op.live()) { hr = DXGI_ERROR_DEVICE_REMOVED; trace.stage = "allocation-callback-reentry"; }
+    if (FAILED(hr) && !std::strcmp(trace.stage, "unknown")) trace.stage = "allocation-callback";
+    if (SUCCEEDED(hr) && !heap->allocation) { hr = E_FAIL; trace.stage = "allocation-handle"; }
+    if (SUCCEEDED(hr)) {
+        hr = native_heap_generation(op.ctx);
+        if (FAILED(hr)) trace.stage = "generation-after-allocate";
+    }
     if (FAILED(hr)) {
-        if (op.live()) native_heap_cleanup(op.ctx, heap);
+        if (op.live()) trace.cleanup_result = native_heap_cleanup(op.ctx, heap);
         if (!heap->allocation) native_heap_erase(op.ctx, heap);
-        return hr;
+        return trace.finish(hr, trace.stage);
     }
     native_export(op.ctx, heap, out);
-    return S_OK;
+    return trace.finish(S_OK, "success");
 }
 int32_t MWD_CALL native_runtime_release(void *owner, void *token);
 int32_t MWD_CALL native_runtime_retain(void *owner, void *token, mwd_allocation *out) {
