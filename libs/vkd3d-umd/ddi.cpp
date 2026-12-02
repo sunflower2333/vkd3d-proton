@@ -123,6 +123,10 @@ struct Context : NativeContextBuffers {
     uint32_t native_context_id = 0;
     uint32_t native_queue_id = 0;
     bool native_submitting = false;
+    // Adapter identity is checked at backend submission and other KMD
+    // boundaries.  Recording commands only needs the last successful result;
+    // a submission invalidates this bit before querying again.
+    bool native_generation_cached = false;
     bool native_surfaces = false;
     unsigned native_backend_calls = 0;
     bool native_destroying = false;

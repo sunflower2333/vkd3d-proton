@@ -4,7 +4,7 @@ void APIENTRY native_resource_copy(D3D12DDI_HCOMMANDLIST h,
     NativeGraphicsCommand command(h);
     if (!command.value) return;
     auto *ctx = command.op.ctx;
-    HRESULT hr = ctx->native_adapter ? native_heap_generation(ctx) : S_OK;
+    HRESULT hr = ctx->native_adapter ? native_heap_generation_cached(ctx) : S_OK;
     if (FAILED(hr) || !sampler_operation_live(command.op)) { command.report(hr); return; }
     vkdu_object *dst = nullptr, *src = nullptr;
     AcquireSRWLockShared(&ctx->resources_lock);

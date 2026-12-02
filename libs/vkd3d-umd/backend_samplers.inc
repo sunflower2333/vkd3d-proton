@@ -109,24 +109,28 @@ int32_t vkdu_texture2d_srv_range(vkdu_object *heap, uint32_t index, vkdu_object 
     D3D12_RESOURCE_DESC resource;
     D3D12_CPU_DESCRIPTOR_HANDLE handle;
     if (!VALID(heap, VKDU_DESCRIPTOR_HEAP) || heap->heap_type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
-            index >= heap->descriptor_count || !VALID(texture, VKDU_TEXTURE2D) ||
-            !vkdu_same_device(heap, texture) || !vkdu_texture_view_compatible(texture->format, format) ||
-            (texture->resource_flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) return E_INVALIDARG;
-    resource = ID3D12Resource_GetDesc(OBJ(ID3D12Resource, texture));
-    if (resource.SampleDesc.Count != 1 || resource.SampleDesc.Quality ||
-            mip >= resource.MipLevels || !mip_count || layer >= resource.DepthOrArraySize || !layer_count ||
-            layer_count > resource.DepthOrArraySize - layer) return E_INVALIDARG;
-    if (mip_count == UINT32_MAX) mip_count = resource.MipLevels - mip;
-    if (mip_count > resource.MipLevels - mip) return E_INVALIDARG;
+            index >= heap->descriptor_count || !vkdu_texture_sample_format(format) ||
+            !mip_count || !layer_count) return E_INVALIDARG;
+    if (texture) {
+        if (!VALID(texture, VKDU_TEXTURE2D) || !vkdu_same_device(heap, texture) ||
+                !vkdu_texture_view_compatible(texture->format, format) ||
+                (texture->resource_flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) return E_INVALIDARG;
+        resource = ID3D12Resource_GetDesc(OBJ(ID3D12Resource, texture));
+        if (resource.SampleDesc.Count != 1 || resource.SampleDesc.Quality ||
+                mip >= resource.MipLevels || layer >= resource.DepthOrArraySize ||
+                layer_count > resource.DepthOrArraySize - layer) return E_INVALIDARG;
+        if (mip_count == UINT32_MAX) mip_count = resource.MipLevels - mip;
+        if (mip_count > resource.MipLevels - mip) return E_INVALIDARG;
+    }
 #if defined(VKDU_ENABLE_TEST_DEVICE) && defined(VKDU_TEST_SUBRESOURCE_VIEW_BASE_ZERO)
     mip = layer = 0;
 #endif
     desc.Format = format;
     desc.ViewDimension = layer || layer_count > 1 ? D3D12_SRV_DIMENSION_TEXTURE2DARRAY : D3D12_SRV_DIMENSION_TEXTURE2D;
 #if defined(VKDU_ENABLE_TEST_DEVICE) && defined(VKDU_TEST_TYPELESS_DROP_SRGB)
-    if (texture->format == DXGI_FORMAT_R8G8B8A8_TYPELESS && format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
+    if (texture && texture->format == DXGI_FORMAT_R8G8B8A8_TYPELESS && format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
         desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    if (texture->format == DXGI_FORMAT_B8G8R8A8_TYPELESS && format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)
+    if (texture && texture->format == DXGI_FORMAT_B8G8R8A8_TYPELESS && format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)
         desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
 #endif
 #if defined(VKDU_ENABLE_TEST_DEVICE) && defined(VKDU_TEST_SRGB_DROP_DECODE)
@@ -141,7 +145,7 @@ int32_t vkdu_texture2d_srv_range(vkdu_object *heap, uint32_t index, vkdu_object 
         desc.Texture2D.MostDetailedMip = mip; desc.Texture2D.MipLevels = mip_count;
     }
     handle.ptr = (SIZE_T)(vkdu_heap_start(heap, 0) + (uint64_t)index * heap->descriptor_stride);
-    ID3D12Device_CreateShaderResourceView(heap->owner, OBJ(ID3D12Resource, texture), &desc, handle);
+    ID3D12Device_CreateShaderResourceView(heap->owner, texture ? OBJ(ID3D12Resource, texture) : NULL, &desc, handle);
     memset(&heap->uav_records[index], 0, sizeof(*heap->uav_records));
     return ID3D12Device_GetDeviceRemovedReason(heap->owner);
 }

@@ -133,7 +133,7 @@ static void (*texture_hook)();
 static uint32_t test_texture_format(vkdu_object *p) { return peer(p)->type; }
 static int32_t test_texture_srv(vkdu_object *heap, uint32_t index, vkdu_object *texture, uint32_t format) {
     ++texture_srv_calls; srv_index = index; srv_buffer = texture; texture_srv_format = format;
-    if (peer(heap)->references < 2 || peer(texture)->references < 2) std::abort();
+    if (peer(heap)->references < 2 || (texture && peer(texture)->references < 2)) std::abort();
     if (texture_hook) texture_hook();
     return next_result;
 }
@@ -141,8 +141,8 @@ static uint32_t seen_texture_range[4];
 static int32_t test_texture_srv_range(vkdu_object *heap, uint32_t index, vkdu_object *texture, uint32_t format,
         uint32_t mip, uint32_t mips, uint32_t layer, uint32_t layers) {
     seen_texture_range[0] = mip; seen_texture_range[1] = mips; seen_texture_range[2] = layer; seen_texture_range[3] = layers;
-    if (mip >= peer(texture)->mips || !mips || mips > peer(texture)->mips - mip ||
-            layer >= peer(texture)->layers || !layers || layers > peer(texture)->layers - layer) return E_INVALIDARG;
+    if (texture && (mip >= peer(texture)->mips || !mips || mips > peer(texture)->mips - mip ||
+            layer >= peer(texture)->layers || !layers || layers > peer(texture)->layers - layer)) return E_INVALIDARG;
     return test_texture_srv(heap, index, texture, format);
 }
 static int32_t test_texture_copy(vkdu_object *command, const vkdu_texture_copy_location *dst,

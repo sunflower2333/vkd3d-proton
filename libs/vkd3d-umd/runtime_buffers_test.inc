@@ -1,4 +1,44 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
+static int test_native_committed_buffer_reentry(Context *ctx, D3D12DDI_HDEVICE device,
+        const D3D12DDI_DEVICE_FUNCS_CORE_0003 &table) {
+    D3D12DDIARG_CREATEHEAP_0001 heap{};
+    heap.ByteSize = UINT64_MAX;
+    heap.MemoryPool = D3D12DDI_MEMORY_POOL_L0;
+    heap.Flags = D3D12DDI_HEAP_FLAG_BUFFERS;
+    heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+    heap.CPUPageProperty = D3D12DDI_CPU_PAGE_PROPERTY_WRITE_BACK;
+    D3D12DDIARG_CREATERESOURCE_0003 resource{};
+    resource.ResourceType = D3D12DDI_RT_BUFFER;
+    resource.Width = 4096;
+    resource.Height = resource.DepthOrArraySize = resource.MipLevels = resource.SampleDesc.Count = 1;
+    resource.Layout = D3D12DDI_TL_ROW_MAJOR;
+    resource.InitialResourceState = static_cast<D3D12DDI_RESOURCE_STATES>(0xac3);
+    NativeHeapSlot heap_storage{}, alternate_heap{};
+    Object resource_storage{}, alternate_resource{};
+    D3D12DDI_HHEAP h{&heap_storage}, other_h{&alternate_heap};
+    D3D12DDI_HRESOURCE r{&resource_storage}, other_r{&alternate_resource};
+    D3D12DDI_HRTRESOURCE runtime{reinterpret_cast<HANDLE>(uintptr_t(0x9988))};
+    const unsigned before_allocations = allocations, before_deallocations = deallocations;
+    bool entered = false;
+    texture_allocation_callback = [&] {
+        if (entered) return;
+        entered = true;
+        if (table.pfnCreateHeapAndResource(device, &heap, h, {}, &resource, nullptr, other_r) != E_INVALIDARG ||
+                table.pfnCreateHeapAndResource(device, &heap, other_h, {}, &resource, nullptr, r) != E_INVALIDARG ||
+                table.pfnCreateHeapAndResource(device, &heap, other_h, runtime, &resource, nullptr, other_r) != E_INVALIDARG)
+            fixture_abort(__LINE__);
+        if (allocations != before_allocations) fixture_abort(__LINE__);
+    };
+    const HRESULT hr = table.pfnCreateHeapAndResource(device, &heap, h, runtime, &resource, nullptr, r);
+    texture_allocation_callback = {};
+    REQUIRE(hr == S_OK && entered && !ctx->native_open_reservations);
+    REQUIRE(allocations == before_allocations + 1);
+    table.pfnDestroyHeapAndResource(device, h, r);
+    REQUIRE(deallocations == before_deallocations + 1 && !ctx->native_heaps && kernel_resources.empty());
+    puts("PASS committed buffer creation reserves its outputs and runtime resource during allocation query");
+    return 0;
+}
+
 static int test_native_buffer_children(Context *ctx, D3D12DDI_HDEVICE device,
         const D3D12DDI_DEVICE_FUNCS_CORE_0003 &table) {
     D3D12DDIARG_CREATEHEAP_0001 heap{};

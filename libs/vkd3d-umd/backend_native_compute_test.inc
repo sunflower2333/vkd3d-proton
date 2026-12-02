@@ -20,7 +20,7 @@ static void check_native_compute_layout(vkdu_device *device)
     CHECK(vkdu_heap_create(device, 0, 8, 0, &cpu_heap));
     CHECK(vkdu_heap_create(device, 0, 8, 1, &gpu_heap));
     CHECK(vkdu_root_create(device, &parameter, 1, 0, &root));
-    CHECK(vkdu_pipeline_create_tokens(device, root, execute_indirect_cs_code_dxbc + 21,
+    CHECK(vkdu_pipeline_create_tokens(device, root, (const uint32_t *)execute_indirect_cs_code_dxbc + 21,
             execute_indirect_cs_code_dxbc[22], &pipeline));
     for (round = 0; round < 8; ++round) {
         const uint32_t first = 64 + round * 32;

@@ -33,14 +33,42 @@ static inline uint32_t vkdu_color_format_family(uint32_t format)
 }
 static inline int vkdu_color_resource_format(uint32_t format)
 { return vkdu_color_format_family(format) != 0; }
+static inline uint32_t vkdu_bc_format_family(uint32_t format)
+{
+    if (format >= 70 && format <= 72) return 70; /* BC1. */
+    if (format >= 73 && format <= 75) return 73; /* BC2. */
+    if (format >= 76 && format <= 78) return 76; /* BC3. */
+    if (format >= 79 && format <= 81) return 79; /* BC4. */
+    if (format >= 82 && format <= 84) return 82; /* BC5. */
+    if (format >= 94 && format <= 96) return 94; /* BC6H. */
+    if (format >= 97 && format <= 99) return 97; /* BC7. */
+    return 0;
+}
+static inline int vkdu_texture_sample_format(uint32_t format)
+{
+    const uint32_t family = vkdu_bc_format_family(format);
+    return format == 41 || format == 61 || vkdu_color_target_format(format) ||
+        (family && format != family);
+}
+static inline int vkdu_texture_storage_format(uint32_t format)
+{
+    return format == 41 || format == 61 || vkdu_color_resource_format(format) ||
+        vkdu_bc_format_family(format);
+}
 static inline int vkdu_texture_view_compatible(uint32_t storage, uint32_t view)
 {
-    if (view == 41) return storage == view; /* R32_FLOAT. */
+    const uint32_t family = vkdu_bc_format_family(view);
+    if (view == 41 || view == 61) return storage == view; /* R32_FLOAT, R8_UNORM. */
+    if (family) return view != family && (storage == view || storage == family);
     return vkdu_color_target_format(view) &&
         (storage == view || storage == vkdu_color_format_family(view));
 }
 static inline int vkdu_copy_format_compatible(uint32_t a, uint32_t b)
-{ return a == b || (vkdu_color_format_family(a) && vkdu_color_format_family(a) == vkdu_color_format_family(b)); }
+{
+    const uint32_t bc_family = vkdu_bc_format_family(a);
+    return a == b || (bc_family && bc_family == vkdu_bc_format_family(b)) ||
+        (vkdu_color_format_family(a) && vkdu_color_format_family(a) == vkdu_color_format_family(b));
+}
 struct vkdu_adapter { uint8_t luid[8]; uint32_t vendor_id, device_id; };
 struct vkdu_boolean_fact { uint32_t known, value; };
 struct vkdu_memory_expectation {
@@ -141,6 +169,7 @@ struct vkdu_graphics_desc {
     uint32_t render_target_count;
     const struct vkdu_render_target_desc *render_targets;
     struct vkdu_stencil_state stencil;
+    uint32_t line_mode;
 };
 struct vkdu_viewport { float x, y, width, height, min_depth, max_depth; };
 struct vkdu_rect { int32_t left, top, right, bottom; };

@@ -13,7 +13,7 @@ void APIENTRY native_stream_output(D3D12DDI_HCOMMANDLIST h, UINT first, UINT cou
     vkdu_stream_output_buffer buffers[4]{};
     if (views) std::memcpy(copy, views, count * sizeof(*views));
     auto *ctx = command.op.ctx;
-    HRESULT hr = ctx->native_adapter ? native_heap_generation(ctx) : S_OK;
+    HRESULT hr = ctx->native_adapter ? native_heap_generation_cached(ctx) : S_OK;
     AcquireSRWLockShared(&ctx->resources_lock);
     for (UINT i = 0; i < count && SUCCEEDED(hr); ++i) {
         const auto v = copy[i];

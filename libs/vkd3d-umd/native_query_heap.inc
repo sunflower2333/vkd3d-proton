@@ -49,7 +49,7 @@ void native_query_command(D3D12DDI_HCOMMANDLIST h, D3D12DDI_HQUERYHEAP heap,
     NativeGraphicsCommand command(h);
     if (!command.value) { command.report(E_INVALIDARG); return; }
     auto *ctx = command.op.ctx;
-    HRESULT hr = ctx->native_adapter ? native_heap_generation(ctx) : S_OK;
+    HRESULT hr = ctx->native_adapter ? native_heap_generation_cached(ctx) : S_OK;
     vkdu_object *query = nullptr, *buffer = nullptr;
     if (SUCCEEDED(hr)) {
         AcquireSRWLockShared(&ctx->resources_lock);
@@ -71,7 +71,7 @@ void native_query_command(D3D12DDI_HCOMMANDLIST h, D3D12DDI_HQUERYHEAP heap,
                 vkdu_command_query(command.value, query, type, first, operation == 0);
         vkdu_object_destroy(buffer); vkdu_object_destroy(query);
     }
-    if (SUCCEEDED(hr) && ctx->native_adapter) hr = native_heap_generation(ctx);
+    if (SUCCEEDED(hr) && ctx->native_adapter) hr = native_heap_generation_cached(ctx);
     command.report(hr);
 }
 void APIENTRY native_begin_query(D3D12DDI_HCOMMANDLIST command, D3D12DDI_HQUERYHEAP heap,

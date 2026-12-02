@@ -76,6 +76,24 @@ template<class Desc> bool native_graphics_state(Context *ctx, void *slot, UINT t
     if (!value || value->shader_words * 4 != sizeof(Desc)) return false;
     std::memcpy(&out, value->shader, sizeof(out)); return true;
 }
+struct NativeRasterizer {
+    D3D12DDI_RASTERIZER_DESC desc;
+    UINT line_mode;
+};
+void APIENTRY native_rasterizer_create(D3D12DDI_HDEVICE h, const D3D12DDI_RASTERIZER_DESC *desc,
+        D3D12DDI_HRASTERIZERSTATE slot) {
+    if (!desc) {
+        native_graphics_state_create<NativeRasterizer, 4>(h, nullptr, slot);
+        return;
+    }
+    UINT line_mode = D3D12DDI_LINE_RASTERIZATION_MODE_ALIASED;
+    if (desc->MultisampleEnable)
+        line_mode = D3D12DDI_LINE_RASTERIZATION_MODE_QUADRILATERAL_WIDE;
+    else if (desc->AntialiasedLineEnable)
+        line_mode = D3D12DDI_LINE_RASTERIZATION_MODE_ALPHA_ANTIALIASED;
+    const NativeRasterizer raster{*desc, line_mode};
+    native_graphics_state_create<NativeRasterizer, 4>(h, &raster, slot);
+}
 struct NativeInputLayout {
     UINT count;
     vkdu_input_element elements[32];
@@ -124,18 +142,23 @@ HRESULT native_graphics_pipeline(Context *ctx, const D3D12DDIARG_CREATE_PIPELINE
     auto *so = native_graphics_find(ctx, request.hGeometryShader.pDrvPrivate, 8);
     auto *hs = native_graphics_find(ctx, request.hHullShader.pDrvPrivate, 9);
     auto *ds = native_graphics_find(ctx, request.hDomainShader.pDrvPrivate, 10);
-    D3D12DDI_BLEND_DESC blend{}; D3D12DDI_RASTERIZER_DESC raster{}; D3D12DDI_DEPTH_STENCIL_DESC depth{};
+    D3D12DDI_BLEND_DESC blend{}; NativeRasterizer rasterizer{}; D3D12DDI_DEPTH_STENCIL_DESC depth{};
     if (!vs || (request.hPixelShader.pDrvPrivate && !ps) ||
             (request.hGeometryShader.pDrvPrivate && !gs && !so) ||
             (request.hHullShader.pDrvPrivate && !hs) || (request.hDomainShader.pDrvPrivate && !ds) ||
             (!hs != !ds) || (hs ? request.PrimitiveTopologyType != D3D12DDI_PRIMITIVE_TOPOLOGY_TYPE_PATCH :
                 request.PrimitiveTopologyType == D3D12DDI_PRIMITIVE_TOPOLOGY_TYPE_PATCH) ||
             !native_graphics_state(ctx, request.hBlendState.pDrvPrivate, 3, blend) ||
-            !native_graphics_state(ctx, request.hRasterizerState.pDrvPrivate, 4, raster) ||
+            !native_graphics_state(ctx, request.hRasterizerState.pDrvPrivate, 4, rasterizer) ||
             !native_graphics_state(ctx, request.hDepthStencilState.pDrvPrivate, 5, depth)) return E_INVALIDARG;
+    const auto &raster = rasterizer.desc;
+    const bool direct_primitives = !request.hGeometryShader.pDrvPrivate && !hs && !ds;
+    const bool solid_triangles = direct_primitives && raster.FillMode == D3D12DDI_FILL_MODE_SOLID &&
+        request.PrimitiveTopologyType == D3D12DDI_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    const bool direct_lines = direct_primitives && request.PrimitiveTopologyType == D3D12DDI_PRIMITIVE_TOPOLOGY_TYPE_LINE;
     if (blend.AlphaToCoverageEnable ||
             raster.DepthBias || raster.DepthBiasClamp != 0 || raster.SlopeScaledDepthBias != 0 ||
-            !raster.ScissorEnable || raster.MultisampleEnable || raster.AntialiasedLineEnable ||
+            !raster.ScissorEnable || (rasterizer.line_mode && !solid_triangles && !direct_lines) ||
             raster.ForcedSampleCount || raster.ConservativeRasterizationMode) return DXGI_ERROR_UNSUPPORTED;
     if (blend.IndependentBlendEnable != FALSE && blend.IndependentBlendEnable != TRUE) return E_INVALIDARG;
     vkdu_render_target_desc targets[VKDU_MAX_RENDER_TARGETS]{};
@@ -151,6 +174,7 @@ HRESULT native_graphics_pipeline(Context *ctx, const D3D12DDIARG_CREATE_PIPELINE
     vkdu_graphics_desc desc{static_cast<UINT>(request.RTVFormats[0]), request.SampleMask,
         static_cast<UINT>(raster.FillMode), static_cast<UINT>(raster.CullMode), static_cast<UINT>(raster.FrontCounterClockwise),
         static_cast<UINT>(raster.DepthClipEnable), blend.RenderTarget[0].RenderTargetWriteMask, 0, nullptr};
+    desc.line_mode = direct_lines ? rasterizer.line_mode : 0;
     desc.render_target_count = request.NumRenderTargets; desc.render_targets = targets;
     desc.depth_format = request.DSVFormat; desc.depth_enable = depth.DepthEnable;
     desc.topology_type = request.PrimitiveTopologyType; desc.strip_cut = request.IBStripCutValue;
@@ -240,7 +264,7 @@ struct NativeGraphicsCommand {
         if (!value) { report(E_INVALIDARG); return; }
         HRESULT hr;
         { NativeBackendCall call(op.ctx); hr = callback(); }
-        if (SUCCEEDED(hr) && op.ctx->native_adapter) hr = native_heap_generation(op.ctx);
+        if (SUCCEEDED(hr) && op.ctx->native_adapter) hr = native_heap_generation_cached(op.ctx);
         report(hr);
     }
 };
@@ -409,7 +433,7 @@ void APIENTRY native_vertex_buffers(D3D12DDI_HCOMMANDLIST h, UINT first, UINT co
     vkdu_vertex_buffer buffers[32]{};
     if (views) std::memcpy(copy, views, count * sizeof(*views));
     auto *ctx = command.op.ctx;
-    HRESULT hr = ctx->native_adapter ? native_heap_generation(ctx) : S_OK;
+    HRESULT hr = ctx->native_adapter ? native_heap_generation_cached(ctx) : S_OK;
     AcquireSRWLockShared(&ctx->resources_lock);
     for (UINT i = 0; i < count && SUCCEEDED(hr); i++) {
         const auto &v = copy[i];
@@ -429,7 +453,7 @@ void APIENTRY native_vertex_buffers(D3D12DDI_HCOMMANDLIST h, UINT first, UINT co
         if (SUCCEEDED(hr)) hr = vkdu_command_vertex_buffers(command.value, first, count, buffers);
         for (UINT i = 0; i < count; i++) vkdu_object_destroy(buffers[i].buffer);
     }
-    if (SUCCEEDED(hr) && ctx->native_adapter) hr = native_heap_generation(ctx);
+    if (SUCCEEDED(hr) && ctx->native_adapter) hr = native_heap_generation_cached(ctx);
     command.report(hr);
 }
 #include "native_depth.inc"
@@ -478,7 +502,7 @@ void native_graphics_tables(D3D12DDI_DEVICE_FUNCS_CORE_0003 *device, D3D12DDI_CO
     device->pfnCreateBlendState = native_graphics_state_create<D3D12DDI_BLEND_DESC, 3, D3D12DDI_HBLENDSTATE>;
     device->pfnDestroyBlendState = native_graphics_state_destroy<3, D3D12DDI_HBLENDSTATE>;
     device->pfnCalcPrivateRasterizerStateSize = native_graphics_state_size<D3D12DDI_RASTERIZER_DESC>;
-    device->pfnCreateRasterizerState = native_graphics_state_create<D3D12DDI_RASTERIZER_DESC, 4, D3D12DDI_HRASTERIZERSTATE>;
+    device->pfnCreateRasterizerState = native_rasterizer_create;
     device->pfnDestroyRasterizerState = native_graphics_state_destroy<4, D3D12DDI_HRASTERIZERSTATE>;
     device->pfnCalcPrivateDepthStencilStateSize = native_graphics_state_size<D3D12DDI_DEPTH_STENCIL_DESC>;
     device->pfnCreateDepthStencilState = native_graphics_state_create<D3D12DDI_DEPTH_STENCIL_DESC, 5, D3D12DDI_HDEPTHSTENCILSTATE>;

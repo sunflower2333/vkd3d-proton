@@ -418,7 +418,10 @@ int32_t vkdu_graphics_pipeline_create_sampled(vkdu_device *device, vkdu_object *
             previous=next;
         }
     }
-    hr = ID3D12Device_CreateGraphicsPipelineState(device->object, &desc, &IID_ID3D12PipelineState, (void **)&pipeline);
+    if (state->line_mode)
+        hr = vkd3d_wddm_create_line_pipeline(device->object, &desc, state->line_mode, &pipeline);
+    else
+        hr = ID3D12Device_CreateGraphicsPipelineState(device->object, &desc, &IID_ID3D12PipelineState, (void **)&pipeline);
  linked_done:
     for (link=0;link<4;++link) free(linked[link]);
     vkd3d_shader_free_shader_signature(&so_signature);

@@ -23,6 +23,7 @@
 #include "vkd3d_descriptor_debug.h"
 #include "vkd3d_rw_spinlock.h"
 #include "vkd3d_timestamp_profiler.h"
+#include "vkd3d_wddm.h"
 #include <stdio.h>
 
 /* ID3D12RootSignature */
@@ -2458,6 +2459,45 @@ HRESULT vkd3d_pipeline_state_desc_from_d3d12_graphics_desc(struct d3d12_pipeline
 
     vkd3d_pipeline_state_desc_fixup(desc);
 
+    return S_OK;
+}
+
+HRESULT vkd3d_wddm_create_line_pipeline(ID3D12Device *iface, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc,
+        D3D12_LINE_RASTERIZATION_MODE line_mode, ID3D12PipelineState **pipeline)
+{
+    struct d3d12_device *device = impl_from_ID3D12Device((d3d12_device_iface *)iface);
+    struct d3d12_pipeline_state_desc pipeline_desc;
+    struct d3d12_pipeline_state *object;
+    HRESULT hr;
+
+    if (!pipeline)
+        return E_POINTER;
+    *pipeline = NULL;
+    if (!device || !desc || desc->PrimitiveTopologyType != D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE ||
+            desc->GS.BytecodeLength || desc->HS.BytecodeLength || desc->DS.BytecodeLength)
+        return E_INVALIDARG;
+    switch (line_mode)
+    {
+        case D3D12_LINE_RASTERIZATION_MODE_ALPHA_ANTIALIASED:
+            if (!device->device_info.line_rasterization_features.smoothLines)
+                return DXGI_ERROR_UNSUPPORTED;
+            break;
+        case D3D12_LINE_RASTERIZATION_MODE_QUADRILATERAL_WIDE:
+        case D3D12_LINE_RASTERIZATION_MODE_QUADRILATERAL_NARROW:
+            if (!device->device_info.line_rasterization_features.rectangularLines ||
+                    (line_mode == D3D12_LINE_RASTERIZATION_MODE_QUADRILATERAL_WIDE &&
+                     !device->device_info.features2.features.wideLines))
+                return DXGI_ERROR_UNSUPPORTED;
+            break;
+        default:
+            return E_INVALIDARG;
+    }
+    if (FAILED(hr = vkd3d_pipeline_state_desc_from_d3d12_graphics_desc(&pipeline_desc, desc)))
+        return hr;
+    pipeline_desc.rasterizer_state.LineRasterizationMode = line_mode;
+    if (FAILED(hr = d3d12_pipeline_state_create(device, VK_PIPELINE_BIND_POINT_GRAPHICS, &pipeline_desc, &object)))
+        return hr;
+    *pipeline = &object->ID3D12PipelineState_iface;
     return S_OK;
 }
 

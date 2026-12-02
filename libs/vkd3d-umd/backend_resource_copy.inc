@@ -16,7 +16,7 @@ int32_t vkdu_command_resource_copy(vkdu_object *command, vkdu_object *dst, vkdu_
         /* Color copies may reinterpret
          * bytes within one implemented typeless family, without conversion. */
         if (dst->width != src->width || dst->height != src->height || !vkdu_copy_format_compatible(dst->format, src->format) ||
-                !vkdu_copy_pixel_bytes(dst->format) || a.MipLevels != b.MipLevels ||
+                !vkdu_copy_block_bytes(dst->format) || a.MipLevels != b.MipLevels ||
                 a.DepthOrArraySize != b.DepthOrArraySize || a.SampleDesc.Count != b.SampleDesc.Count ||
                 a.SampleDesc.Quality != b.SampleDesc.Quality) return E_INVALIDARG;
     }

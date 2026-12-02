@@ -22,7 +22,7 @@ int32_t vkdu_buffer_allocation(vkdu_device *device, uint64_t width, uint64_t *by
 static int32_t vkdu_texture_desc(uint32_t width, uint32_t height, uint32_t format, D3D12_RESOURCE_DESC *desc)
 {
     if (!width || !height || width > 16384 || height > 16384 ||
-            (format != DXGI_FORMAT_R32_FLOAT && !vkdu_color_resource_format(format))) return E_INVALIDARG;
+            !vkdu_texture_storage_format(format)) return E_INVALIDARG;
     memset(desc, 0, sizeof(*desc));
     desc->Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; desc->Width = width; desc->Height = height;
     desc->DepthOrArraySize = desc->MipLevels = desc->SampleDesc.Count = 1; desc->Format = format;
@@ -133,9 +133,13 @@ int32_t vkdu_texture2d_place(vkdu_device *device, vkdu_object *heap, uint64_t of
     }
     return hr;
 }
-static uint32_t vkdu_copy_pixel_bytes(uint32_t format)
+static uint32_t vkdu_copy_block_bytes(uint32_t format)
 {
+    const uint32_t family = vkdu_bc_format_family(format);
+    if (family)
+        return family == DXGI_FORMAT_BC1_TYPELESS || family == DXGI_FORMAT_BC4_TYPELESS ? 8 : 16;
     switch (format) {
+    case DXGI_FORMAT_R8_UNORM: return 1;
     case DXGI_FORMAT_D16_UNORM: return 2;
     case DXGI_FORMAT_R32_FLOAT: case DXGI_FORMAT_D32_FLOAT:
     case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_TYPELESS:
@@ -166,14 +170,18 @@ static int32_t vkdu_copy_location(vkdu_object *command, const struct vkdu_textur
         native->SubresourceIndex = location->offset;
         *width = max(1u, resource->width >> mip); *height = max(1u, resource->height >> mip); *format = resource->format;
     } else {
-        uint32_t pixel_bytes = vkdu_copy_pixel_bytes(location->format);
+        uint32_t block = vkdu_bc_format_family(location->format) ? 4 : 1;
+        uint32_t row_bytes, row_count;
+        uint32_t block_bytes = vkdu_copy_block_bytes(location->format);
         if (location->footprint != 1 || !VALID(resource, VKDU_BUFFER) || location->offset % 512 ||
                 !location->width || location->width > 16384 || !location->height || location->height > 16384 ||
-                !pixel_bytes || location->depth != 1 || location->row_pitch % 256 ||
-                location->row_pitch < location->width * pixel_bytes ||
+                !block_bytes || location->depth != 1 || location->row_pitch % 256 ||
                 (destination && resource->heap_type == D3D12_HEAP_TYPE_UPLOAD) ||
                 (!destination && resource->heap_type == D3D12_HEAP_TYPE_READBACK)) return E_INVALIDARG;
-        bytes = (uint64_t)location->row_pitch * (location->height - 1) + location->width * pixel_bytes;
+        row_bytes = (location->width + block - 1) / block * block_bytes;
+        row_count = (location->height + block - 1) / block;
+        if (location->row_pitch < row_bytes) return E_INVALIDARG;
+        bytes = (uint64_t)location->row_pitch * (row_count - 1) + row_bytes;
         if (location->offset > resource->bytes || bytes > resource->bytes - location->offset) return E_INVALIDARG;
         native->Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
         native->PlacedFootprint.Offset = location->offset; native->PlacedFootprint.Footprint.Format = location->format;
@@ -214,10 +222,28 @@ int32_t vkdu_command_texture_copy(vkdu_object *command, const struct vkdu_textur
     native_box.left = box ? box->left : 0; native_box.top = box ? box->top : 0;
     native_box.front = box ? box->front : 0; native_box.right = box ? box->right : sw;
     native_box.bottom = box ? box->bottom : sh; native_box.back = box ? box->back : 1;
+    if (vkdu_bc_format_family(sf) && src->footprint && x <= dw && y <= dh) {
+        /* A physical footprint may pad the last block beyond a mip edge. */
+        if (native_box.right == sw && native_box.left < sw &&
+                sw - native_box.left > dw - x && sw - native_box.left - (dw - x) < 4)
+            native_box.right = native_box.left + (dw - x);
+        if (native_box.bottom == sh && native_box.top < sh &&
+                sh - native_box.top > dh - y && sh - native_box.top - (dh - y) < 4)
+            native_box.bottom = native_box.top + (dh - y);
+    }
     if (native_box.front || native_box.back != 1 || native_box.left >= native_box.right ||
             native_box.top >= native_box.bottom || native_box.right > sw || native_box.bottom > sh ||
             x > dw || native_box.right - native_box.left > dw - x ||
             y > dh || native_box.bottom - native_box.top > dh - y) return E_INVALIDARG;
+    if (vkdu_bc_format_family(sf)) {
+        const uint32_t width = native_box.right - native_box.left;
+        const uint32_t height = native_box.bottom - native_box.top;
+        if ((native_box.left | native_box.top | x | y) & 3) return E_INVALIDARG;
+        if ((width & 3) && ((!src->footprint && native_box.right != sw) || (!dst->footprint && x + width != dw)))
+            return E_INVALIDARG;
+        if ((height & 3) && ((!src->footprint && native_box.bottom != sh) || (!dst->footprint && y + height != dh)))
+            return E_INVALIDARG;
+    }
 #if defined(VKDU_ENABLE_TEST_DEVICE) && defined(VKDU_TEST_TEXTURE_DROP_OFFSET)
     /* Semantic negative control only: real GPU readback must observe this. */
     if (src->footprint) native_src.PlacedFootprint.Offset = 0;

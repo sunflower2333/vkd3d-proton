@@ -18,7 +18,7 @@ static HRESULT vkdu_texture_shape_desc(const struct vkdu_texture2d_shape *shape,
             (shape->flags == D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL ?
                 !vkdu_depth_format(shape->format) :
              shape->flags == D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET ? !vkdu_color_resource_format(shape->format) :
-                shape->format != DXGI_FORMAT_R32_FLOAT && !vkdu_color_resource_format(shape->format))) return E_INVALIDARG;
+                !vkdu_texture_storage_format(shape->format))) return E_INVALIDARG;
     memset(desc, 0, sizeof(*desc));
     desc->Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     desc->Width = shape->width; desc->Height = shape->height;

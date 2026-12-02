@@ -100,6 +100,15 @@ static int test_native_adapter_facts() {
     REQUIRE(ctx->native_facts.has_cached_coherent_memory.known && ctx->native_facts.has_cached_coherent_memory.value &&
         ctx->native_facts.owned_allocations_only.known && ctx->native_facts.owned_allocations_only.value);
     REQUIRE(native_heap_generation(ctx) == S_OK); // 160's unknown owned bit is not capability loss.
+    // Recording-side command callbacks share one successful identity result;
+    // submission invalidates it before the next KMD query.
+    const auto cached_query = query_calls;
+    ctx->native_generation_cached = false;
+    REQUIRE(native_heap_generation_cached(ctx) == S_OK && query_calls == cached_query + 1);
+    REQUIRE(native_heap_generation_cached(ctx) == S_OK && query_calls == cached_query + 1);
+    ctx->native_generation_cached = false;
+    REQUIRE(native_heap_generation_cached(ctx) == S_OK && query_calls == cached_query + 2);
+    std::printf("PASS ADAPTER_FACTS cached generation: repeated recording checks avoid redundant QueryAdapterInfoCb until invalidated\n");
     D3D12DDI_DEVICE_FUNCS_CORE_0003 table{};
     D3D12DDI_COMMAND_LIST_FUNCS_3D_0003 commands{};
     D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001 queue{};

@@ -62,6 +62,27 @@ static int check_native_textures() {
     device.pfnCreateShaderResourceView(h, &srv, target);
     REQUIRE(texture_locks_free && texture_srv_calls == 6 && peer(texture.backend)->references == 1);
     texture_hook = nullptr; texture_slots[0] = nullptr;
+    // The callback above retired the previous descriptor heap. Null views
+    // still require a live destination heap, so create fresh runtime storage.
+    Object null_heap{};
+    REQUIRE(device.pfnCreateDescriptorHeap(h, &heap_args, {&null_heap}) == S_OK);
+    D3D12DDI_CPU_DESCRIPTOR_HANDLE null_target{
+        static_cast<SIZE_T>(test_start(null_heap.backend, 0) + 3 * 32)};
+    srv.hDrvResource = {};
+    srv.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    srv.Tex2D.MipLevels = UINT32_MAX;
+    device.pfnCreateShaderResourceView(h, &srv, null_target);
+    REQUIRE(texture_srv_calls == 7 && !srv_buffer && texture_srv_format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB &&
+            seen_texture_range[1] == UINT32_MAX);
+    srv.hDrvResource = {&command};
+    device.pfnCreateShaderResourceView(h, &srv, null_target);
+    REQUIRE(texture_srv_calls == 7 && reported == E_INVALIDARG);
+    srv.hDrvResource = {};
+    reported = S_OK;
+    D3D12DDI_CPU_DESCRIPTOR_HANDLE invalid_null_target{null_target.ptr + 1};
+    device.pfnCreateShaderResourceView(h, &srv, invalid_null_target);
+    REQUIRE(texture_srv_calls == 7 && reported == E_INVALIDARG);
+    device.pfnDestroyDescriptorHeap(h, {&null_heap});
     REQUIRE(bind(&ctx, &upload, make_peer(ctx.backend, VKDU_BUFFER), VKDU_BUFFER) == S_OK);
     REQUIRE(bind(&ctx, &command, make_peer(ctx.backend, VKDU_COMMAND_LIST), VKDU_COMMAND_LIST) == S_OK);
     D3D12DDIARG_BUFFER_PLACEMENT dst{}, src{};
@@ -101,12 +122,24 @@ static int check_native_textures() {
         REQUIRE(texture_copy_calls == prior + 1 && seen_texture_src.format == format &&
             seen_texture_src.row_pitch == 256 && seen_texture_src.offset == 512);
     }
+    const auto copies_before_bc3 = texture_copy_calls;
+    auto bc3_footprint = D3D12DDIARG_PHYSICAL_SUBRESOURCE_PITCHED_LAYOUT{
+        DXGI_FORMAT_BC3_UNORM, 688, 188, 1, 2816, 132352};
+    D3D12DDIARG_PLACED_RESOURCE bc3_buffer{D3D12DDI_RL_PLACED_PHYSICAL_SUBRESOURCE_PITCHED, &bc3_footprint};
+    peer(texture.backend)->type = DXGI_FORMAT_BC3_UNORM;
+    commands.pfnCopyTextureRegion({&command}, &dst, image, 0, 0, 0, &src, bc3_buffer, nullptr);
+    REQUIRE(texture_copy_calls == copies_before_bc3 + 1 &&
+            seen_texture_src.format == DXGI_FORMAT_BC3_UNORM && seen_texture_src.width == 688 &&
+            seen_texture_src.height == 188 && seen_texture_src.row_pitch == 2816);
+    bc3_footprint.SlicePitch -= bc3_footprint.Pitch;
+    commands.pfnCopyTextureRegion({&command}, &dst, image, 0, 0, 0, &src, bc3_buffer, nullptr);
+    REQUIRE(texture_copy_calls == copies_before_bc3 + 1 && reported == E_INVALIDARG);
     footprint.Format = DXGI_FORMAT_R32_FLOAT; peer(texture.backend)->type = DXGI_FORMAT_R32_FLOAT;
     texture_slots[0] = &texture; texture_slots[1] = &upload; texture_slots[2] = &command;
     texture_placement = &src; texture_layout = &footprint; texture_box_input = &box; texture_hook = texture_poison;
     const unsigned before_destroy = destroys; next_result = E_FAIL;
     commands.pfnCopyTextureRegion({&command}, &dst, image, 2, 2, 0, &src, buffer, &box);
-    REQUIRE(texture_locks_free && destroys == before_destroy + 3 && texture_copy_calls == 8 &&
+    REQUIRE(texture_locks_free && destroys == before_destroy + 3 && texture_copy_calls == copies_before_bc3 + 2 &&
             seen_texture_src.offset == 512 && seen_texture_src.row_pitch == 256 && seen_texture_box.right == 3 && reported == E_FAIL);
     texture_hook = nullptr; texture_placement = nullptr; texture_layout = nullptr; texture_box_input = nullptr;
     for (auto &slot : texture_slots) slot = nullptr;

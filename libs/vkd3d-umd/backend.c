@@ -614,10 +614,8 @@ int32_t vkdu_buffer_uav(vkdu_object *heap, uint32_t index, vkdu_object *buffer,
         element_size = stride;
     } else {
         if (counter) return E_INVALIDARG;
-        switch (format) {
-            case DXGI_FORMAT_R32_UINT: case DXGI_FORMAT_R32_SINT: case DXGI_FORMAT_R32_FLOAT: element_size = 4; break;
-            default: return E_NOTIMPL;
-        }
+        element_size = vkd3d_wddm_buffer_uav_element_size(heap->owner, format);
+        if (!element_size) return DXGI_ERROR_UNSUPPORTED;
     }
     if (first > buffer->bytes / element_size || count > buffer->bytes / element_size - first) return E_INVALIDARG;
     if (counter) {

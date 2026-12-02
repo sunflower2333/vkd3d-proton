@@ -13,7 +13,7 @@ int32_t vkdu_format_support(vkdu_device *device, uint32_t format, uint32_t *flag
      * that is "no support", not a device error. */
     if (FAILED(hr)) { *flags = 0; return S_OK; }
     // Intersect the actual typed resource/view/copy implementation with Vulkan.
-    if (format == DXGI_FORMAT_R32_FLOAT || vkdu_color_target_format(format)) {
+    if (vkdu_texture_sample_format(format)) {
         if (info.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE) value |= VKDU_FORMAT_SAMPLE;
         if (info.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_GATHER) value |= VKDU_FORMAT_GATHER;
     }

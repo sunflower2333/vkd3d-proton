@@ -87,7 +87,7 @@ static void check_resinfo_dimensions(vkdu_device *device, unsigned scope)
             desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
             desc.Texture2D.MipLevels = 1;
-            ID3D12Device_CreateShaderResourceView(raw_device, NULL, &desc, handle);
+            CHECK(vkdu_texture2d_srv_range(heap, 0, NULL, DXGI_FORMAT_R32_FLOAT, 0, 1, 0, 1));
             handle.ptr += ID3D12Device_GetDescriptorHandleIncrementSize(raw_device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
             desc.Texture2DArray.MipLevels = 1; desc.Texture2DArray.ArraySize = 1;

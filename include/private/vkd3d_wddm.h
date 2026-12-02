@@ -14,6 +14,9 @@ HRESULT vkd3d_create_device_wddm(const struct vkd3d_device_create_info *info,
         const struct mwd_device_create_info *runtime, REFIID iid, void **device);
 HRESULT vkd3d_create_heap_wddm(ID3D12Device *device, const D3D12_HEAP_DESC *desc,
         void *owner, void *token, ID3D12Heap **heap);
+HRESULT vkd3d_wddm_create_line_pipeline(ID3D12Device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc,
+        D3D12_LINE_RASTERIZATION_MODE line_mode, ID3D12PipelineState **pipeline);
+uint32_t vkd3d_wddm_buffer_uav_element_size(ID3D12Device *device, DXGI_FORMAT format);
 HRESULT vkd3d_create_native_image_wddm(ID3D12Device *device, const D3D12_RESOURCE_DESC *desc,
         void *owner, void *token, uint32_t stride, int preserve_contents, ID3D12Resource **resource);
 HRESULT vkd3d_wddm_queue_bind(ID3D12CommandQueue *queue, void *owner, void *token);

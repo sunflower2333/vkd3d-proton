@@ -130,13 +130,31 @@ bool native_header_valid(const NativeAbiHeader &h, uint32_t size) {
 }
 
 HRESULT native_heap_generation(Context *ctx) {
-    if (ctx->native_retiring || !ctx->runtime_device.handle) return DXGI_ERROR_DEVICE_REMOVED;
+    if (!ctx || ctx->native_retiring || !ctx->runtime_device.handle) {
+        if (ctx) ctx->native_generation_cached = false;
+        return DXGI_ERROR_DEVICE_REMOVED;
+    }
     NativeAdapterFacts current_facts{};
     HRESULT hr = native_query_adapter_facts(*ctx->native_adapter, current_facts);
-    if (ctx->native_retiring || hr == DXGI_ERROR_UNSUPPORTED) return DXGI_ERROR_DEVICE_REMOVED;
-    if (FAILED(hr)) return hr;
-    return native_same_identity_facts(current_facts, ctx->native_facts)
-        ? S_OK : DXGI_ERROR_DEVICE_REMOVED;
+    if (ctx->native_retiring || hr == DXGI_ERROR_UNSUPPORTED) {
+        ctx->native_generation_cached = false;
+        return DXGI_ERROR_DEVICE_REMOVED;
+    }
+    if (FAILED(hr)) {
+        ctx->native_generation_cached = false;
+        return hr;
+    }
+    if (!native_same_identity_facts(current_facts, ctx->native_facts)) {
+        ctx->native_generation_cached = false;
+        return DXGI_ERROR_DEVICE_REMOVED;
+    }
+    ctx->native_generation_cached = true;
+    return S_OK;
+}
+HRESULT native_heap_generation_cached(Context *ctx) {
+    if (!ctx || ctx->native_retiring || !ctx->runtime_device.handle)
+        return DXGI_ERROR_DEVICE_REMOVED;
+    return ctx->native_generation_cached ? S_OK : native_heap_generation(ctx);
 }
 
 vkdu_texture2d_shape native_texture_shape(const D3D12DDIARG_CREATERESOURCE_0003 &r) {
@@ -145,6 +163,13 @@ vkdu_texture2d_shape native_texture_shape(const D3D12DDIARG_CREATERESOURCE_0003 
 }
 bool native_texture_subresources(const D3D12DDIARG_CREATERESOURCE_0003 &r) {
     return r.ResourceType == D3D12DDI_RT_TEXTURE2D && (r.MipLevels != 1 || r.DepthOrArraySize != 1 || r.SampleDesc.Count != 1);
+}
+bool native_buffer_placement_empty(const D3D12DDIARG_BUFFER_PLACEMENT &placement) {
+    // The i386 ABI pads the 32-bit resource handle before the 64-bit offset.
+    // Padding is not part of the DDI request and need not be initialized by
+    // the runtime or by a field-wise copy of the placement structure.
+    const auto &base = placement.BaseAddress.UMD;
+    return !base.hResource.pDrvPrivate && !base.Offset;
 }
 HRESULT native_heap_desc(const D3D12DDIARG_CREATEHEAP_0001 *heap,
         const D3D12DDIARG_CREATERESOURCE_0003 *resource) {
@@ -167,33 +192,32 @@ HRESULT native_heap_desc(const D3D12DDIARG_CREATEHEAP_0001 *heap,
     if (heap->Flags == D3D12DDI_HEAP_FLAG_NON_RT_DS_TEXTURES || heap->Flags == D3D12DDI_HEAP_FLAG_RT_DS_TEXTURES) {
         const bool rt = heap->Flags == D3D12DDI_HEAP_FLAG_RT_DS_TEXTURES;
         if (!resource || heap->CPUPageProperty != D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE) return DXGI_ERROR_UNSUPPORTED;
-        const bool depth = rt && resource->Flags == D3D12DDI_RESOURCE_FLAG_0003_DEPTH_STENCIL;
         const UINT resource_flags = static_cast<UINT>(resource->Flags);
-        const UINT color_flags = resource_flags & ~static_cast<UINT>(D3D12DDI_RESOURCE_FLAG_0003_SHADER_RESOURCE);
-        D3D12DDIARG_BUFFER_PLACEMENT no_reuse{};
+        // The runtime includes SHADER_RESOURCE unless the API denies shader reads.
+        // Normalize this independent binding bit for both color and depth resources.
+        const UINT binding_flags = resource_flags & ~static_cast<UINT>(D3D12DDI_RESOURCE_FLAG_0003_SHADER_RESOURCE);
+        const bool depth = rt && binding_flags == D3D12DDI_RESOURCE_FLAG_0003_DEPTH_STENCIL;
         const auto shape = native_texture_shape(*resource);
         if (resource->ResourceType != D3D12DDI_RT_TEXTURE2D || resource->Width > 16384 ||
                 !vkdu_texture2d_shape_valid(&shape) ||
-                (depth ? !vkdu_depth_format(resource->Format) :
-                 resource->Format != DXGI_FORMAT_R32_FLOAT && !vkdu_color_resource_format(resource->Format)) ||
+                (depth ? !vkdu_depth_format(resource->Format) : !vkdu_texture_storage_format(resource->Format)) ||
                 (depth && resource->SampleDesc.Count != 1) ||
-                (depth ? resource_flags != 2u : color_flags != (rt ? 1u : 0u)) ||
+                (depth ? binding_flags != 2u : binding_flags != (rt ? 1u : 0u)) ||
                 (rt && !depth && !vkdu_color_resource_format(resource->Format)) || resource->pRowMajorLayout ||
                 (resource->Layout != D3D12DDI_TL_UNDEFINED && resource->Layout != D3D12DDI_TL_DEVICE_DEPENDENT_SWIZZLE_0) ||
-                std::memcmp(&resource->ReuseBufferGPUVA, &no_reuse, sizeof(no_reuse))) return DXGI_ERROR_UNSUPPORTED;
+                !native_buffer_placement_empty(resource->ReuseBufferGPUVA)) return DXGI_ERROR_UNSUPPORTED;
         const UINT state = resource->InitialResourceState;
         if (depth) return !state || state == D3D12DDI_RESOURCE_STATE_DEPTH_WRITE ||
             state == D3D12DDI_RESOURCE_STATE_DEPTH_READ || state == 0x400 || state == 0x800 ? S_OK : DXGI_ERROR_UNSUPPORTED;
         return !state || (rt && state == 4) || state == 0x400 || state == 0x800 || state == 0x40 || state == 0x80 || state == 0xc0 || state == 0x1000 || state == 0x2000 ? S_OK : DXGI_ERROR_UNSUPPORTED;
     }
     if (resource) {
-        D3D12DDIARG_BUFFER_PLACEMENT no_reuse{};
         if (resource->ResourceType != D3D12DDI_RT_BUFFER || !resource->Width || resource->Width > heap->ByteSize ||
                 resource->Height != 1 || resource->DepthOrArraySize != 1 || resource->MipLevels != 1 ||
                 resource->Format != DXGI_FORMAT_UNKNOWN || resource->SampleDesc.Count != 1 || resource->SampleDesc.Quality ||
                 resource->Layout != D3D12DDI_TL_ROW_MAJOR ||
                 (static_cast<UINT>(resource->Flags) & ~static_cast<UINT>(D3D12DDI_RESOURCE_FLAG_0003_SHADER_RESOURCE)) || resource->pRowMajorLayout ||
-                std::memcmp(&resource->ReuseBufferGPUVA, &no_reuse, sizeof(no_reuse))) return DXGI_ERROR_UNSUPPORTED;
+                !native_buffer_placement_empty(resource->ReuseBufferGPUVA)) return DXGI_ERROR_UNSUPPORTED;
         const uint32_t state = static_cast<uint32_t>(resource->InitialResourceState);
         if (!vkdu_buffer_read_state(state) && state != 0x400 && state != D3D12DDI_RESOURCE_STATE_UNORDERED_ACCESS &&
                 state != D3D12DDI_RESOURCE_STATE_STREAM_OUT)
@@ -211,6 +235,42 @@ NativeHeap *native_heap_find(Context *ctx, void *slot) {
         if (heap->slot == slot) return heap;
     return nullptr;
 }
+
+// Linked under error_mutex for the entire operation, including calls that
+// release the mutex or reenter the driver through the runtime.
+struct NativeOpenReservation {
+    Context *context;
+    void *heap, *resource;
+    HANDLE runtime_resource;
+    NativeOpenReservation *next;
+    NativeOpenReservation(Context *ctx, void *h, void *r, HANDLE runtime = nullptr)
+        : context(ctx), heap(h), resource(r), runtime_resource(runtime), next(ctx->native_open_reservations) {
+        ctx->native_open_reservations = this;
+    }
+    ~NativeOpenReservation() {
+        auto **link = &context->native_open_reservations;
+        while (*link && *link != this) link = &(*link)->next;
+        if (*link) *link = next;
+    }
+};
+
+bool native_open_slot_pending(Context *ctx, void *slot) {
+    if (!ctx || !slot) return false;
+    for (auto *entry = ctx->native_open_reservations; entry; entry = entry->next)
+        if (entry->heap == slot || entry->resource == slot) return true;
+    return false;
+}
+
+bool native_runtime_resource_in_use(const Context *ctx, HANDLE runtime) {
+    if (!runtime) return false;
+    for (auto *entry = ctx->native_open_reservations; entry; entry = entry->next)
+        if (entry->runtime_resource == runtime) return true;
+    for (auto *heap = ctx->native_heaps; heap; heap = heap->next)
+        if (heap->runtime_resource == runtime) return true;
+    return false;
+}
+
+bool native_open_slots_free(Context *ctx, void *heap, void *resource);
 
 void native_heap_erase(Context *ctx, NativeHeap *heap) {
     auto **cursor = &ctx->native_heaps;
@@ -347,14 +407,39 @@ HRESULT native_heap_reserve(Context *ctx, NativeHeap *heap, uint64_t requested =
     return S_OK;
 }
 
+HRESULT native_resource_allocation(Context *ctx, const D3D12DDIARG_CREATERESOURCE_0003 &resource,
+        D3D12DDI_RESOURCE_ALLOCATION_INFO &info) {
+    const bool texture = resource.ResourceType == D3D12DDI_RT_TEXTURE2D;
+    const bool render_target = texture && (resource.Flags & D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET);
+    const bool depth = texture && (resource.Flags & D3D12DDI_RESOURCE_FLAG_0003_DEPTH_STENCIL);
+    NativeBackendCall call(ctx);
+    if (native_texture_subresources(resource)) {
+        const auto shape = native_texture_shape(resource);
+        return vkdu_texture2d_shape_allocation(ctx->backend, &shape, &info.ResourceDataSize, &info.ResourceDataAlignment);
+    }
+    if (depth)
+        return vkdu_depth_allocation(ctx->backend, static_cast<UINT>(resource.Width), resource.Height,
+            resource.Format, &info.ResourceDataSize, &info.ResourceDataAlignment);
+    if (render_target)
+        return vkdu_render_target_allocation_format(ctx->backend, static_cast<UINT>(resource.Width), resource.Height,
+            resource.Format, &info.ResourceDataSize, &info.ResourceDataAlignment);
+    if (texture)
+        return vkdu_texture2d_allocation(ctx->backend, static_cast<UINT>(resource.Width), resource.Height,
+            resource.Format, &info.ResourceDataSize, &info.ResourceDataAlignment);
+    return vkdu_buffer_allocation(ctx->backend, resource.Width, &info.ResourceDataSize, &info.ResourceDataAlignment);
+}
+
 void APIENTRY native_allocation_info(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATERESOURCE_0003 *resource,
         D3D12DDI_RESOURCE_OPTIMIZATION_FLAGS flags, UINT64 restriction, UINT visible,
         D3D12DDI_RESOURCE_ALLOCATION_INFO *out) {
     NativeHeapOperation op(context(h));
     if (!op.live()) { error(op.ctx, DXGI_ERROR_DEVICE_REMOVED); return; }
+    // CheckResourceAllocationInfo accepts zero as the single-GPU node mask,
+    // equivalent to bit zero (PFND3D12DDI_CHECKRESOURCEALLOCATIONINFO_0088).
+    const UINT visible_mask = visible ? visible : 1;
     const uint64_t required_alignment = resource && resource->ResourceType == D3D12DDI_RT_TEXTURE2D &&
         resource->SampleDesc.Count > 1 ? 4194304 : native_heap_alignment;
-    if (!resource || !out || visible != 1 || (restriction && restriction != required_alignment)) {
+    if (!resource || !out || visible_mask != 1 || (restriction && restriction != required_alignment)) {
         error(op.ctx, E_INVALIDARG); return;
     }
     auto request = *resource;
@@ -378,19 +463,7 @@ void APIENTRY native_allocation_info(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREAT
     HRESULT hr = native_heap_desc(&bound, &request);
     if (FAILED(hr)) { error(op.ctx, hr); return; }
     D3D12DDI_RESOURCE_ALLOCATION_INFO result{};
-    const auto shape = native_texture_shape(request);
-    {
-        NativeBackendCall call(op.ctx);
-        hr = native_texture_subresources(request) ? vkdu_texture2d_shape_allocation(op.ctx->backend, &shape,
-                &result.ResourceDataSize, &result.ResourceDataAlignment) :
-            depth ? vkdu_depth_allocation(op.ctx->backend, static_cast<UINT>(request.Width), request.Height, request.Format,
-                &result.ResourceDataSize, &result.ResourceDataAlignment) :
-            render_target ? vkdu_render_target_allocation_format(op.ctx->backend, static_cast<UINT>(request.Width), request.Height, request.Format,
-                &result.ResourceDataSize, &result.ResourceDataAlignment) :
-            texture ? vkdu_texture2d_allocation(op.ctx->backend, static_cast<UINT>(request.Width), request.Height,
-                request.Format, &result.ResourceDataSize, &result.ResourceDataAlignment) :
-            vkdu_buffer_allocation(op.ctx->backend, request.Width, &result.ResourceDataSize, &result.ResourceDataAlignment);
-    }
+    hr = native_resource_allocation(op.ctx, request, result);
     if (SUCCEEDED(hr) && op.ctx->native_adapter) hr = native_heap_generation(op.ctx);
     if (!op.live()) hr = DXGI_ERROR_DEVICE_REMOVED;
     if (SUCCEEDED(hr) && (!result.ResourceDataSize || result.ResourceDataSize > bound.ByteSize ||
@@ -465,53 +538,28 @@ HRESULT native_heap_create_impl(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATEHEAP
         return native_primary_create(h, args, slot, runtime_resource, resource, resource_slot);
     NativeHeapOperation op(context(h));
     if (!op.live()) return DXGI_ERROR_DEVICE_REMOVED;
-    D3D12DDIARG_CREATEHEAP_0001 implicit_heap;
-    if (args->ByteSize == UINT64_MAX && resource) {
-        // Committed resource: the runtime leaves the heap size to the driver.
-        // Size the implicit heap to the resource's own allocation.
-        const bool is_texture = resource->ResourceType == D3D12DDI_RT_TEXTURE2D;
-        const bool is_rt = is_texture && (resource->Flags & D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET);
-        const bool is_depth = is_texture && (resource->Flags & D3D12DDI_RESOURCE_FLAG_0003_DEPTH_STENCIL);
-        const auto implicit_shape = native_texture_shape(*resource);
-        uint64_t bytes = 0, alignment = 0;
-        HRESULT size_hr;
-        {
-            NativeBackendCall call(op.ctx);
-            size_hr = native_texture_subresources(*resource) ?
-                vkdu_texture2d_shape_allocation(op.ctx->backend, &implicit_shape, &bytes, &alignment) :
-                is_depth ? vkdu_depth_allocation(op.ctx->backend, static_cast<UINT>(resource->Width), resource->Height,
-                    resource->Format, &bytes, &alignment) :
-                is_rt ? vkdu_render_target_allocation_format(op.ctx->backend, static_cast<UINT>(resource->Width),
-                    resource->Height, resource->Format, &bytes, &alignment) :
-                is_texture ? vkdu_texture2d_allocation(op.ctx->backend, static_cast<UINT>(resource->Width), resource->Height,
-                    resource->Format, &bytes, &alignment) :
-                vkdu_buffer_allocation(op.ctx->backend, resource->Width, &bytes, &alignment);
-        }
-        if (!op.live()) return DXGI_ERROR_DEVICE_REMOVED;
-        if (FAILED(size_hr)) return size_hr;
-        if (!bytes || !alignment) return E_INVALIDARG;
-        implicit_heap = *args;
-        implicit_heap.Alignment = alignment;
-        implicit_heap.ByteSize = (bytes + alignment - 1) / alignment * alignment;
-        args = &implicit_heap;
-    }
-    HRESULT hr = native_heap_desc(args, resource);
-    if (FAILED(hr)) return hr;
-    if (!op.ctx->kernel_callbacks.pfnDeallocate2Cb) return DXGI_ERROR_UNSUPPORTED;
+    auto *ctx = op.ctx;
+    auto heap_request = *args;
+    const auto resource_request = resource ? *resource : D3D12DDIARG_CREATERESOURCE_0003{};
+    args = &heap_request;
+    if (resource) resource = &resource_request;
+    const bool implicit = args->ByteSize == UINT64_MAX && resource;
+    HRESULT hr;
+    if (!implicit && FAILED(hr = native_heap_desc(args, resource))) return hr;
+    if (!ctx->kernel_callbacks.pfnDeallocate2Cb) return DXGI_ERROR_UNSUPPORTED;
     // This is an optional performance hint, never an initial clear. Validate
     // all used fields before any callback can expire the caller's storage.
     // Vulkan has no matching creation hint and the embedded VKD3D engine also
     // ignores optimized_clear_value (resource.c). Do not invent GPU work or
     // a dependency on a clear value after creation.
     if (FAILED(hr = native_heap_optimized_clear(resource, clear))) return hr;
-    auto *ctx = op.ctx;
-    const auto heap_request = *args;
-    const auto resource_request = resource ? *resource : D3D12DDIARG_CREATERESOURCE_0003{};
-    args = &heap_request;
-    if (resource) resource = &resource_request;
     if (!slot.pDrvPrivate || (resource != nullptr) != (resource_slot.pDrvPrivate != nullptr) ||
+            slot.pDrvPrivate == h.pDrvPrivate || resource_slot.pDrvPrivate == h.pDrvPrivate ||
             native_heap_find(ctx, slot.pDrvPrivate) || native_open_slot_pending(ctx, slot.pDrvPrivate) ||
-            native_open_slot_pending(ctx, resource_slot.pDrvPrivate)) return E_INVALIDARG;
+            native_open_slot_pending(ctx, resource_slot.pDrvPrivate) ||
+            (resource && !native_open_slots_free(ctx, slot.pDrvPrivate, resource_slot.pDrvPrivate)) ||
+            native_runtime_resource_in_use(ctx, runtime_resource.handle)) return E_INVALIDARG;
+    NativeOpenReservation reservation(ctx, slot.pDrvPrivate, resource_slot.pDrvPrivate, runtime_resource.handle);
     const bool texture = resource && resource->ResourceType == D3D12DDI_RT_TEXTURE2D;
     const bool render_target = texture && (resource->Flags & D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET);
     const bool depth = texture && (resource->Flags & D3D12DDI_RESOURCE_FLAG_0003_DEPTH_STENCIL);
@@ -519,26 +567,22 @@ HRESULT native_heap_create_impl(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATEHEAP
     const auto shape = resource ? native_texture_shape(*resource) : vkdu_texture2d_shape{};
     D3D12DDI_RESOURCE_ALLOCATION_INFO resource_info{};
     if (resource) {
-        uint64_t bytes = 0, alignment = 0;
-        {
-            NativeBackendCall call(ctx);
-            hr = subresources ? vkdu_texture2d_shape_allocation(ctx->backend, &shape, &bytes, &alignment) :
-                depth ? vkdu_depth_allocation(ctx->backend, static_cast<UINT>(resource->Width), resource->Height, resource->Format,
-                    &bytes, &alignment) : render_target ? vkdu_render_target_allocation_format(ctx->backend, static_cast<UINT>(resource->Width), resource->Height, resource->Format,
-                    &bytes, &alignment) : texture ? vkdu_texture2d_allocation(ctx->backend, static_cast<UINT>(resource->Width), resource->Height,
-                    resource->Format, &bytes, &alignment) : vkdu_buffer_allocation(ctx->backend, resource->Width, &bytes, &alignment);
-        }
+        hr = native_resource_allocation(ctx, *resource, resource_info);
         if (!op.live()) return DXGI_ERROR_DEVICE_REMOVED;
         if (FAILED(hr)) return hr;
-        if (!bytes || bytes % alignment || alignment != (args->Alignment ? args->Alignment : native_heap_alignment) || bytes > args->ByteSize)
+        const auto bytes = resource_info.ResourceDataSize;
+        const auto alignment = resource_info.ResourceDataAlignment;
+        if (!bytes || !alignment || bytes % alignment) return E_INVALIDARG;
+        if (implicit) {
+            // The runtime leaves the committed heap size to the driver.
+            heap_request.ByteSize = bytes;
+            heap_request.Alignment = alignment;
+            if (FAILED(hr = native_heap_desc(args, resource))) return hr;
+        }
+        if (alignment != (args->Alignment ? args->Alignment : native_heap_alignment) || bytes > args->ByteSize)
             return E_INVALIDARG;
-        resource_info.ResourceDataSize = bytes;
-        resource_info.ResourceDataAlignment = alignment;
         resource_info.Layout = texture ? D3D12DDI_TL_DEVICE_DEPENDENT_SWIZZLE_0 : D3D12DDI_TL_ROW_MAJOR;
     }
-    if (runtime_resource.handle)
-        for (auto *existing = ctx->native_heaps; existing; existing = existing->next)
-            if (existing->runtime_resource == runtime_resource.handle) return E_INVALIDARG;
     if (FAILED(hr = native_heap_generation(ctx)) || FAILED(hr = native_heap_open_context(ctx))) return hr;
     auto *heap = new (std::nothrow) NativeHeap;
     if (!heap) return E_OUTOFMEMORY;

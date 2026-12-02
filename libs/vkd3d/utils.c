@@ -19,6 +19,7 @@
 #define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
 
 #include "vkd3d_private.h"
+#include "vkd3d_wddm.h"
 
 #include <errno.h>
 
@@ -955,6 +956,20 @@ struct vkd3d_format_footprint vkd3d_format_footprint_for_plane(const struct vkd3
         footprint.block_byte_count = format->byte_count * format->block_byte_count;
         return footprint;
     }
+}
+
+uint32_t vkd3d_wddm_buffer_uav_element_size(ID3D12Device *iface, DXGI_FORMAT dxgi_format)
+{
+    struct d3d12_device *device = impl_from_ID3D12Device((d3d12_device_iface *)iface);
+    const struct vkd3d_format *format;
+
+    if (!device || !(format = vkd3d_get_format(device, dxgi_format, false)) ||
+            format->type == VKD3D_FORMAT_TYPE_TYPELESS || format->is_emulated ||
+            format->vk_aspect_mask != VK_IMAGE_ASPECT_COLOR_BIT || format->plane_count != 1 ||
+            vkd3d_format_is_compressed(format) ||
+            !(format->vk_format_features_buffer & VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT))
+        return 0;
+    return format->byte_count;
 }
 
 VkFormat vkd3d_internal_get_vk_format(const struct d3d12_device *device, DXGI_FORMAT dxgi_format)

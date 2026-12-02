@@ -88,6 +88,37 @@ static int check_native_graphics() {
     REQUIRE(graphics_state.input_count == 1 && graphics_elements[0].reg == 7 && graphics_elements[0].offset == 12 &&
         graphics_elements[0].slot == 5 && graphics_elements[0].step_rate == 2 && graphics_elements[0].per_instance == 1);
     device.pfnDestroyPipelineState(h, {&pipeline});
+    device.pfnDestroyRasterizerState(h, {&raster});
+    rs.MultisampleEnable = TRUE;
+    device.pfnCreateRasterizerState(h, &rs, {&raster});
+    REQUIRE(device.pfnCreatePipelineState(h, &pso) == S_OK && graphics_state.topology_type == 3);
+    device.pfnDestroyPipelineState(h, {&pipeline});
+    pso.PrimitiveTopologyType = D3D12DDI_PRIMITIVE_TOPOLOGY_TYPE_LINE;
+    REQUIRE(device.pfnCreatePipelineState(h, &pso) == S_OK &&
+        graphics_state.line_mode == D3D12DDI_LINE_RASTERIZATION_MODE_QUADRILATERAL_WIDE);
+    device.pfnDestroyPipelineState(h, {&pipeline});
+    device.pfnDestroyRasterizerState(h, {&raster});
+    D3D12DDI_RASTERIZER_DESC_0102 modern{};
+    modern.FillMode = rs.FillMode;
+    modern.CullMode = rs.CullMode;
+    modern.DepthClipEnable = rs.DepthClipEnable;
+    modern.ScissorEnable = rs.ScissorEnable;
+    for (const auto mode : {D3D12DDI_LINE_RASTERIZATION_MODE_QUADRILATERAL_NARROW,
+            D3D12DDI_LINE_RASTERIZATION_MODE_ALPHA_ANTIALIASED}) {
+        modern.LineRasterizationMode = mode;
+        d0108_rasterizer(h, &modern, {&raster});
+        REQUIRE(device.pfnCreatePipelineState(h, &pso) == S_OK && graphics_state.line_mode == mode);
+        device.pfnDestroyPipelineState(h, {&pipeline});
+        device.pfnDestroyRasterizerState(h, {&raster});
+    }
+    pso.PrimitiveTopologyType = D3D12DDI_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    rs.FillMode = D3D12DDI_FILL_MODE_WIREFRAME;
+    device.pfnCreateRasterizerState(h, &rs, {&raster});
+    REQUIRE(device.pfnCreatePipelineState(h, &pso) == DXGI_ERROR_UNSUPPORTED);
+    device.pfnDestroyRasterizerState(h, {&raster});
+    rs.FillMode = D3D12DDI_FILL_MODE_SOLID;
+    rs.MultisampleEnable = FALSE;
+    device.pfnCreateRasterizerState(h, &rs, {&raster});
     REQUIRE(!check_native_mrt_pipeline(&ctx,h,device,pso,bs,blend));
     for (const auto format : {DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8A8_UNORM,
             DXGI_FORMAT_B8G8R8A8_UNORM_SRGB}) {

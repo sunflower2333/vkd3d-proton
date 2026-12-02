@@ -44,25 +44,6 @@ HRESULT native_open_request(const D3D12DDIARG_OPENHEAP_0003 *args, NativeOpenReq
     return S_OK;
 }
 
-struct NativeOpenReservation {
-    Context *context;
-    void *heap, *resource;
-    NativeOpenReservation *next;
-    NativeOpenReservation(Context *ctx, void *h, void *r) : context(ctx), heap(h), resource(r), next(ctx->native_open_reservations) {
-        ctx->native_open_reservations = this;
-    }
-    ~NativeOpenReservation() {
-        auto **link = &context->native_open_reservations;
-        while (*link && *link != this) link = &(*link)->next;
-        if (*link) *link = next;
-    }
-};
-bool native_open_slot_pending(Context *ctx, void *slot) {
-    if (!ctx || !slot) return false;
-    for (auto *entry = ctx->native_open_reservations; entry; entry = entry->next)
-        if (entry->heap == slot || entry->resource == slot) return true;
-    return false;
-}
 bool native_open_slots_free(Context *ctx, void *heap, void *resource) {
     const auto h = reinterpret_cast<uintptr_t>(heap), r = reinterpret_cast<uintptr_t>(resource);
     if (!h || !r || h > UINTPTR_MAX - sizeof(NativeHeapSlot) || r > UINTPTR_MAX - sizeof(Object) ||
@@ -92,9 +73,10 @@ HRESULT APIENTRY native_open_heap(D3D12DDI_HDEVICE device, const D3D12DDIARG_OPE
     if (FAILED(hr)) return hr;
     if (!runtime.handle || heap_slot.pDrvPrivate == device.pDrvPrivate || resource_slot.pDrvPrivate == device.pDrvPrivate ||
             !native_open_slots_free(ctx, heap_slot.pDrvPrivate, resource_slot.pDrvPrivate) ||
-            native_open_slot_pending(ctx, heap_slot.pDrvPrivate) || native_open_slot_pending(ctx, resource_slot.pDrvPrivate))
+            native_open_slot_pending(ctx, heap_slot.pDrvPrivate) || native_open_slot_pending(ctx, resource_slot.pDrvPrivate) ||
+            native_runtime_resource_in_use(ctx, runtime.handle))
         return E_INVALIDARG;
-    NativeOpenReservation reservation(ctx, heap_slot.pDrvPrivate, resource_slot.pDrvPrivate);
+    NativeOpenReservation reservation(ctx, heap_slot.pDrvPrivate, resource_slot.pDrvPrivate, runtime.handle);
     NativeHeap *heap = nullptr;
     hr = native_surface_import(ctx, request.allocation, request.kernel_resource,
         request.share.key, request.info.size, runtime.handle, &heap);

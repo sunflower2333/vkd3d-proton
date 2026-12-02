@@ -206,6 +206,10 @@ int32_t native_runtime_submit_on_queue(void *owner, void *queue_token, uint32_t 
     HRESULT hr = native_submission_reap(ctx);
     if (FAILED(hr)) return hr;
     if (ctx->native_submission_count == native_submission_limit) return DXGI_ERROR_WAS_STILL_DRAWING;
+    // A reset can happen while a command list is being recorded.  Force the
+    // KMD identity query at the submission boundary after the recording-side
+    // cache has elided redundant per-command queries.
+    ctx->native_generation_cached = false;
     hr = native_heap_generation(ctx);
     if (FAILED(hr)) return hr;
     if (queue && queue->closing) return DXGI_ERROR_DEVICE_REMOVED;
@@ -328,6 +332,10 @@ int32_t native_runtime_submit_on_queue(void *owner, void *queue_token, uint32_t 
     native_trace("submit: RenderCb hr=%08x bytes=%u allocations=%u patches=%u", (unsigned)hr, (unsigned)bytes,
         allocation_count, owned_count);
     ctx->native_submitting = false;
+    // Do not let a failed RenderCb leave a recording-side success cached for
+    // the next command list.  The post-submit query below repopulates it only
+    // after the callback and completion state are known to be usable.
+    ctx->native_generation_cached = false;
     submitted->pending = false;
     if (!op.live()) return DXGI_ERROR_DEVICE_REMOVED;
     // All replacement buffers are consumed even on callback failure.
