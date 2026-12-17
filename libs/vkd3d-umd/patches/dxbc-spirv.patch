@@ -1,0 +1,24 @@
+--- a/dxbc/dxbc_io_map.cpp
++++ b/dxbc/dxbc_io_map.cpp
+@@ -1026,8 +1026,6 @@
+ 
+   /* Create mapping entries. We actually need to create one entry for each
+    * array element since the load/store logic may otherwise assume vectors. */
+-  uint32_t elementIndex = util::popcnt(util::bextract(elementMask, 0u, elementShift));
+-
+   for (auto component : componentMask) {
+     auto& mapping = m_variables.emplace_back();
+     mapping.regType = regType;
+@@ -1037,7 +1035,11 @@
+     mapping.componentMask = component;
+     mapping.baseType = builder.getOp(def).getType();
+     mapping.baseDef = def;
+-    mapping.baseIndex = elementIndex++;
++    /* A consumer declaration can read only a subset of the linked signature.
++     * Count all preceding signature components, including unused ones in this
++     * same register, rather than numbering the declaration from zero. */
++    mapping.baseIndex = util::popcnt(util::bextract(elementMask, 0u,
++      elementShift + util::tzcnt(uint8_t(component))));
+   }
+ 
+   return true;
