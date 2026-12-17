@@ -866,59 +866,52 @@ int32_t vkdu_allocator_create(vkdu_device *device, uint32_t type, vkdu_object **
 }
 int32_t vkdu_allocator_reset(vkdu_object *allocator)
 {
+    ID3D12CommandAllocator *native;
+    uint64_t start = 0;
+    unsigned int spins = 0;
     HRESULT hr;
     if (!VALID(allocator, VKDU_ALLOCATOR) || allocator->bundle_recordings || allocator->bundle_users)
         return E_INVALIDARG;
-    /* The runtime signals application fences on its own queue context, so an
-     * application can legally reset after its fence completes but before the
-     * embedded fence worker has observed the same GPU completion (Turnip polls
-     * completion). A reset then would be skipped and the allocator would keep
-     * every command buffer and upload chunk. Rotate to an idle spare instead of
-     * waiting; the busy one is recycled once its submissions retire. */
+    /* Application fence completion can precede embedded fence retirement.
+     * Recheck every pool after each wakeup. Older work on a spare will
+     * often retire before the most recently submitted allocator. */
+    native = OBJ(ID3D12CommandAllocator, allocator);
+    while (vkd3d_wddm_allocator_pending(native))
     {
-        ID3D12CommandAllocator *native = OBJ(ID3D12CommandAllocator, allocator);
-        if (vkd3d_wddm_allocator_pending(native))
-        {
-            ID3D12CommandAllocator *idle = NULL;
-            uint32_t i;
-            for (i = 0; i < allocator->spare_count; ++i)
-                if (!vkd3d_wddm_allocator_pending(allocator->spare_allocators[i])) {
-                    idle = allocator->spare_allocators[i];
-                    allocator->spare_allocators[i] = native;
-                    break;
-                }
-            if (!idle && allocator->spare_count < ARRAY_SIZE(allocator->spare_allocators) &&
-                    SUCCEEDED(ID3D12Device_CreateCommandAllocator(allocator->owner, allocator->command_type,
-                        &IID_ID3D12CommandAllocator, (void **)&idle)))
-                allocator->spare_allocators[allocator->spare_count++] = native;
-            if (idle) {
-                allocator->object = (IUnknown *)idle;
-                hr = ID3D12CommandAllocator_Reset(idle);
-                if (SUCCEEDED(hr)) ++allocator->allocator_generation;
-                return hr;
+        ID3D12CommandAllocator *idle = NULL;
+        uint32_t i;
+        for (i = 0; i < allocator->spare_count; ++i)
+            if (!vkd3d_wddm_allocator_pending(allocator->spare_allocators[i])) {
+                idle = allocator->spare_allocators[i];
+                break;
             }
-            /* All spares busy: bounded wait for the fence worker. */
-            {
-#ifdef _WIN32
-                LARGE_INTEGER freq, start, now;
-                unsigned int spins = 0;
-                QueryPerformanceFrequency(&freq); QueryPerformanceCounter(&start);
-                do {
-                    Sleep(spins++ < 16 ? 0 : 1);
-                    QueryPerformanceCounter(&now);
-                } while (vkd3d_wddm_allocator_pending(native) && now.QuadPart - start.QuadPart < freq.QuadPart / 4);
-#else
-                const uint64_t start = vkd3d_get_current_time_ns();
-                const struct timespec delay = {0, 1000000};
-                unsigned int spins = 0;
-                do {
-                    if (spins++ < 16) sched_yield();
-                    else nanosleep(&delay, NULL);
-                } while (vkd3d_wddm_allocator_pending(native) &&
-                        vkd3d_get_current_time_ns() - start < 250000000);
-#endif
-            }
+        if (!idle && !spins && i < ARRAY_SIZE(allocator->spare_allocators)) {
+            if (FAILED(ID3D12Device_CreateCommandAllocator(allocator->owner, allocator->command_type,
+                    &IID_ID3D12CommandAllocator, (void **)&idle))) idle = NULL;
         }
+        if (idle) {
+            hr = ID3D12CommandAllocator_Reset(idle);
+            if (SUCCEEDED(hr)) {
+                allocator->spare_allocators[i] = native;
+                if (i == allocator->spare_count) ++allocator->spare_count;
+                allocator->object = (IUnknown *)idle;
+                ++allocator->allocator_generation;
+            } else if (i == allocator->spare_count) {
+                ID3D12CommandAllocator_Release(idle);
+            }
+            return hr;
+        }
+        if (!spins) start = vkd3d_get_current_time_ns();
+        else if (vkd3d_get_current_time_ns() - start >= 250000000) break;
+#ifdef _WIN32
+        Sleep(spins++ < 16 ? 0 : 1);
+#else
+        if (spins++ < 16) sched_yield();
+        else {
+            const struct timespec delay = {0, 1000000};
+            nanosleep(&delay, NULL);
+        }
+#endif
     }
     hr = ID3D12CommandAllocator_Reset(OBJ(ID3D12CommandAllocator, allocator));
     if (SUCCEEDED(hr)) ++allocator->allocator_generation;
